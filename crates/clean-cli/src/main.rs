@@ -1,5 +1,6 @@
 mod analyze;
 mod apply;
+mod dev_cmd;
 mod dupes_cmd;
 mod fmt;
 mod junk;
@@ -39,6 +40,9 @@ enum Cmd {
         /// Session file to write (default: clean-session.json next to the exe's working dir)
         #[arg(long, short)]
         output: Option<PathBuf>,
+        /// Print the summary as JSON on stdout (progress stays on stderr)
+        #[arg(long)]
+        json: bool,
     },
     /// Show where the space went, based on the last scan session
     Analyze {
@@ -51,6 +55,9 @@ enum Cmd {
         /// Show only one section
         #[arg(long, value_enum)]
         by: Option<analyze::Section>,
+        /// Print the report as JSON on stdout
+        #[arg(long)]
+        json: bool,
     },
     /// Find junk files in known-safe locations (dry run by default)
     Junk {
@@ -64,6 +71,9 @@ enum Cmd {
         /// history/cookies). These are skipped by default.
         #[arg(long)]
         all: bool,
+        /// Print the report as JSON on stdout (with --apply, requires --yes)
+        #[arg(long)]
+        json: bool,
     },
     /// Find duplicate files under a path (dry run by default)
     Dupes {
@@ -84,6 +94,35 @@ enum Cmd {
         /// Skip the confirmation prompt (for scripting)
         #[arg(long, requires = "apply")]
         yes: bool,
+        /// Print the report as JSON on stdout (with --apply, requires --yes)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find regenerable developer build artifacts (node_modules, target, venvs, ...) under a path (dry run by default)
+    Dev {
+        /// Root to search, e.g. D:\Projects
+        path: PathBuf,
+        /// Max projects to display in the text report
+        #[arg(long, default_value_t = 30)]
+        top: usize,
+        /// Artifact path to delete (repeatable). Must match a path from this scan exactly.
+        #[arg(long = "delete")]
+        deletes: Vec<String>,
+        /// Delete every artifact recommended as stale (untouched for more than 30 days)
+        #[arg(long)]
+        recommended: bool,
+        /// Actually delete the selected artifacts (moves them to the Recycle Bin)
+        #[arg(long)]
+        apply: bool,
+        /// Remove folders outright instead of recycling (much faster for huge trees; NOT undoable)
+        #[arg(long, requires = "apply")]
+        permanent: bool,
+        /// Skip the confirmation prompt (for scripting)
+        #[arg(long, requires = "apply")]
+        yes: bool,
+        /// Print the report as JSON on stdout (with --apply, requires --yes)
+        #[arg(long)]
+        json: bool,
     },
     /// Restore the files recycled by the last apply session
     Undo {
@@ -167,9 +206,20 @@ fn main() -> ExitCode {
             path,
             excludes,
             output,
-        } => cmd_scan(path, excludes, output),
-        Cmd::Analyze { session, top, by } => cmd_analyze(session, top, by),
-        Cmd::Junk { apply, yes, all } => cmd_junk(apply, yes, all),
+            json,
+        } => cmd_scan(path, excludes, output, json),
+        Cmd::Analyze {
+            session,
+            top,
+            by,
+            json,
+        } => cmd_analyze(session, top, by, json),
+        Cmd::Junk {
+            apply,
+            yes,
+            all,
+            json,
+        } => cmd_junk(apply, yes, all, json),
         Cmd::Dupes {
             path,
             min_size,
@@ -177,6 +227,7 @@ fn main() -> ExitCode {
             top,
             apply,
             yes,
+            json,
         } => cmd_dupes(
             dupes_cmd::DupesArgs {
                 path,
@@ -186,7 +237,27 @@ fn main() -> ExitCode {
             },
             apply,
             yes,
+            json,
         ),
+        Cmd::Dev {
+            path,
+            top,
+            deletes,
+            recommended,
+            apply,
+            permanent,
+            yes,
+            json,
+        } => cmd_dev(DevOpts {
+            path,
+            top,
+            deletes,
+            recommended,
+            apply,
+            permanent,
+            yes,
+            json,
+        }),
         Cmd::Undo { manifest } => cmd_undo(manifest),
         Cmd::Rules {
             cmd: RulesCmd::List,
@@ -218,7 +289,31 @@ fn main() -> ExitCode {
     }
 }
 
-fn cmd_scan(path: PathBuf, excludes: Vec<String>, output: Option<PathBuf>) -> Result<(), String> {
+/// `--json` is for machines: with `--apply` it must not stop at an interactive
+/// prompt, so `--yes` is mandatory there.
+fn json_needs_yes(json: bool, apply: bool, yes: bool) -> Result<(), String> {
+    if json && apply && !yes {
+        return Err(
+            "--json with --apply requires --yes (machine-readable mode has no interactive prompt)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn print_json(v: &serde_json::Value) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(v).expect("json serialization")
+    );
+}
+
+fn cmd_scan(
+    path: PathBuf,
+    excludes: Vec<String>,
+    output: Option<PathBuf>,
+    json: bool,
+) -> Result<(), String> {
     let output = output.unwrap_or_else(|| PathBuf::from(DEFAULT_SESSION_FILE));
     let bar = ProgressBar::new_spinner();
     bar.set_style(
@@ -239,6 +334,18 @@ fn cmd_scan(path: PathBuf, excludes: Vec<String>, output: Option<PathBuf>) -> Re
     let session = Session::from_scan(&path, outcome);
     session.save(&output).map_err(|e| e.to_string())?;
 
+    if json {
+        print_json(&serde_json::json!({
+            "root": session.root,
+            "files": session.file_count(),
+            "dirs": session.dir_count(),
+            "total_bytes": session.total_file_bytes(),
+            "skipped": session.skipped.len(),
+            "elapsed_secs": elapsed.as_secs_f64(),
+            "session": output.display().to_string(),
+        }));
+        return Ok(());
+    }
     println!("Scan complete: {}", session.root);
     println!("  files:    {}", session.file_count());
     println!("  dirs:     {}", session.dir_count());
@@ -257,27 +364,123 @@ fn cmd_scan(path: PathBuf, excludes: Vec<String>, output: Option<PathBuf>) -> Re
     Ok(())
 }
 
-fn cmd_junk(do_apply: bool, yes: bool, include_optional: bool) -> Result<(), String> {
-    let (targets, bases) = junk::report(!do_apply, include_optional);
+/// Shared tail of every apply-capable command: run the deletion, then render
+/// either the text outcome or the JSON report with the outcome embedded.
+fn finish_apply(
+    targets: Vec<(String, u64)>,
+    yes: bool,
+    mode: apply::Mode,
+    json_report: Option<serde_json::Value>,
+) -> Result<(), String> {
+    let report = apply::run(targets, yes, mode)?;
+    match json_report {
+        Some(mut v) => {
+            v["aborted"] = serde_json::Value::Bool(report.is_none());
+            v["apply"] = report
+                .as_ref()
+                .map(|r| r.to_json())
+                .unwrap_or(serde_json::Value::Null);
+            print_json(&v);
+        }
+        None => match report {
+            Some(r) => apply::print_report(&r, mode),
+            None => println!("Aborted. Nothing was deleted."),
+        },
+    }
+    Ok(())
+}
+
+fn cmd_junk(do_apply: bool, yes: bool, include_optional: bool, json: bool) -> Result<(), String> {
+    json_needs_yes(json, do_apply, yes)?;
+    if !json {
+        if do_apply {
+            println!("Scanning junk locations...");
+        } else {
+            println!("Scanning junk locations (dry run - nothing will be deleted)...");
+        }
+    }
+    let reports = junk::collect_reports();
+    if !json {
+        junk::print_report(&reports, !do_apply, include_optional);
+    }
     if !do_apply {
+        if json {
+            print_json(&junk::to_json(&reports, include_optional, true));
+        }
         return Ok(());
     }
     // Junk findings are authorized only under their own rule bases.
+    let (targets, bases) = junk::targets_and_bases(&reports, include_optional);
     let targets: Vec<(String, u64)> = targets
         .into_iter()
         .filter(|(p, _)| clean_core::safety::deletion_allowed(std::path::Path::new(p), &bases))
         .collect();
-    apply::apply(targets, yes)
+    let json_report = json.then(|| junk::to_json(&reports, include_optional, false));
+    finish_apply(targets, yes, apply::Mode::Recycle, json_report)
 }
 
-fn cmd_dupes(args: dupes_cmd::DupesArgs, do_apply: bool, yes: bool) -> Result<(), String> {
+fn cmd_dupes(
+    args: dupes_cmd::DupesArgs,
+    do_apply: bool,
+    yes: bool,
+    json: bool,
+) -> Result<(), String> {
+    json_needs_yes(json, do_apply, yes)?;
     let groups = dupes_cmd::find(&args)?;
-    dupes_cmd::print_report(&args, &groups, !do_apply)?;
-    if !do_apply || groups.is_empty() {
+    if !json {
+        dupes_cmd::print_report(&args, &groups, !do_apply)?;
+    }
+    if !do_apply {
+        if json {
+            print_json(&dupes_cmd::to_json(&args, &groups, true));
+        }
         return Ok(());
     }
     let targets = dupes_cmd::deletable_targets(&groups);
-    apply::apply(targets, yes)
+    let json_report = json.then(|| dupes_cmd::to_json(&args, &groups, false));
+    finish_apply(targets, yes, apply::Mode::Recycle, json_report)
+}
+
+struct DevOpts {
+    path: PathBuf,
+    top: usize,
+    deletes: Vec<String>,
+    recommended: bool,
+    apply: bool,
+    permanent: bool,
+    yes: bool,
+    json: bool,
+}
+
+fn cmd_dev(o: DevOpts) -> Result<(), String> {
+    json_needs_yes(o.json, o.apply, o.yes)?;
+    let projects = dev_cmd::scan(&o.path)?;
+    let now = junk::now_unix();
+    if !o.json {
+        dev_cmd::print_report(&o.path, &projects, now, !o.apply, o.top);
+    }
+    if !o.apply {
+        if o.json {
+            print_json(&dev_cmd::to_json(&o.path, &projects, now, true));
+        }
+        return Ok(());
+    }
+    if o.deletes.is_empty() && !o.recommended {
+        return Err(
+            "--apply needs --delete <path> (repeatable) and/or --recommended to say which artifacts to remove"
+                .into(),
+        );
+    }
+    let targets = dev_cmd::select_targets(&projects, &o.deletes, o.recommended, now)?;
+    let mode = if o.permanent {
+        apply::Mode::PermanentDirs
+    } else {
+        apply::Mode::Recycle
+    };
+    let json_report = o
+        .json
+        .then(|| dev_cmd::to_json(&o.path, &projects, now, false));
+    finish_apply(targets, o.yes, mode, json_report)
 }
 
 fn cmd_undo(manifest: Option<PathBuf>) -> Result<(), String> {
@@ -308,10 +511,15 @@ fn cmd_analyze(
     session_path: PathBuf,
     top: usize,
     by: Option<analyze::Section>,
+    json: bool,
 ) -> Result<(), String> {
     let session = Session::load(&session_path).map_err(|e| {
         format!("{e}\nHint: run `clean scan <path>` first to create a session file.")
     })?;
-    analyze::run(&session, top, by);
+    if json {
+        print_json(&analyze::to_json(&session, top, by, junk::now_unix()));
+    } else {
+        analyze::run(&session, top, by);
+    }
     Ok(())
 }

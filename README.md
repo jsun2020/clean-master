@@ -85,16 +85,44 @@ clean junk                    # find junk in known-safe locations (DRY RUN)
 clean junk --apply            # move it to the Recycle Bin (asks confirmation)
 clean dupes D:\Photos         # find duplicate files (DRY RUN, full BLAKE3 verify)
 clean dupes D:\Photos --apply # recycle redundant copies (one always survives)
+clean dev D:\Projects         # regenerable build artifacts: node_modules, target, venvs (DRY RUN)
+clean dev D:\Projects --apply --recommended          # recycle the ones untouched for 30+ days
+clean dev D:\Projects --apply --delete "D:\Projects\app\node_modules"   # exact paths from the report
 clean undo                    # restore everything from the last apply
 clean rules list              # every junk rule + why it is safe
 ```
+
+Every report command accepts `--json` for scripts and agents (progress stays on
+stderr, stdout is one JSON document; `--json --apply` requires `--yes`). Apply
+results are embedded as `"apply": {requested, deleted, bytes, failed[], manifest}`.
+
+### AI-assisted cleanup (`/clean-master`)
+
+The repo ships a Claude Code skill (`.claude/skills/clean-master`) and a Haiku
+subagent (`.claude/agents/clean-master-haiku.md`) that drive the CLI for you:
+the subagent surveys junk, dev artifacts, duplicates and space usage in dry-run
+mode and returns one ranked plan; you approve batches; the skill runs exactly
+those `--apply --yes` commands and reports the undo manifest. Install once:
+
+```
+cargo install --path crates/clean-cli          # puts `clean` on PATH
+mklink /J %USERPROFILE%\.claude\skills\clean-master <repo>\.claude\skills\clean-master
+copy <repo>\.claude\agents\clean-master-haiku.md %USERPROFILE%\.claude\agents\
+```
+
+The survey step can never delete anything (`--apply`, `--yes`, `--permanent`
+are forbidden to it); deletions happen only in the main session after you
+approve a specific batch, and only through `clean`.
 
 ## Safety model (non-negotiable)
 
 - Dry run is the default everywhere; deletion requires `--apply` plus a typed
   confirmation (`--yes` skips the prompt for scripting).
-- Deletion means Recycle Bin, never permanent. Every apply writes a
-  `clean-undo-<id>.json` manifest; `clean undo` restores from it.
+- Deletion means Recycle Bin. Every apply writes a `clean-undo-<id>.json`
+  manifest in the working directory; `clean undo` restores from it. The one
+  exception is opt-in: `clean dev --apply --permanent` removes build-artifact
+  folders outright (recycling a 100k-file `node_modules` takes minutes under
+  EDR); it is never the default and the report says it cannot be undone.
 - Junk rules only ever match inside their documented base directory and skip
   recently-modified files. Duplicates: full-content BLAKE3 verification, and
   one copy of every group always survives.

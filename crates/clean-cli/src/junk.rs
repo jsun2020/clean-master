@@ -1,6 +1,8 @@
 use crate::fmt::human_bytes;
 use clean_core::rules::{self, RuleReport};
 use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, CellAlignment, Table};
+use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_unix() -> i64 {
@@ -14,20 +16,72 @@ pub fn collect_reports() -> Vec<RuleReport> {
     rules::evaluate_all(&rules::builtin_rules(), now_unix())
 }
 
-/// Report what would be (or is about to be) reclaimed, grouped by category.
-/// Returns the deletable targets and the rule bases they are authorized under.
-///
 /// Opt-in rules (`default_apply == false`, e.g. browser history / cookies) are
-/// always shown so the user knows they exist, but their files are only
-/// returned as targets when `include_optional` is set (`clean junk --all`).
-pub fn report(dry: bool, include_optional: bool) -> (Vec<(String, u64)>, Vec<std::path::PathBuf>) {
-    if dry {
-        println!("Scanning junk locations (dry run - nothing will be deleted)...");
-    } else {
-        println!("Scanning junk locations...");
-    }
-    let reports = collect_reports();
+/// always shown so the user knows they exist, but their files only become
+/// targets when `include_optional` is set (`clean junk --all`).
+fn is_selected(r: &RuleReport, include_optional: bool) -> bool {
+    r.rule.default_apply || include_optional
+}
 
+/// The deletable targets and the rule bases they are authorized under.
+/// Only selected rules contribute.
+pub fn targets_and_bases(
+    reports: &[RuleReport],
+    include_optional: bool,
+) -> (Vec<(String, u64)>, Vec<PathBuf>) {
+    let selected = reports.iter().filter(|r| is_selected(r, include_optional));
+    let bases: Vec<PathBuf> = selected.clone().map(|r| PathBuf::from(&r.base)).collect();
+    let targets: Vec<(String, u64)> = selected
+        .flat_map(|r| r.findings.iter())
+        .map(|f| (f.record.path.clone(), f.record.size))
+        .collect();
+    (targets, bases)
+}
+
+/// Machine-readable junk report (`clean junk --json`). Rules with no findings
+/// are omitted to keep the payload small for automated consumers.
+pub fn to_json(reports: &[RuleReport], include_optional: bool, dry: bool) -> Value {
+    let mut rows = Vec::new();
+    let (mut total_files, mut total_bytes) = (0usize, 0u64);
+    let (mut skipped_files, mut skipped_bytes) = (0usize, 0u64);
+    for r in reports {
+        if r.findings.is_empty() {
+            continue;
+        }
+        let selected = is_selected(r, include_optional);
+        if selected {
+            total_files += r.findings.len();
+            total_bytes += r.bytes;
+        } else {
+            skipped_files += r.findings.len();
+            skipped_bytes += r.bytes;
+        }
+        rows.push(json!({
+            "id": r.rule.id,
+            "category": r.rule.category.label(),
+            "risk": format!("{:?}", r.rule.risk).to_lowercase(),
+            "apply": if r.rule.default_apply { "default" } else { "opt-in" },
+            "selected": selected,
+            "base": r.base,
+            "files": r.findings.len(),
+            "bytes": r.bytes,
+            "min_age_days": r.rule.min_age_days,
+            "rationale": r.rule.rationale,
+        }));
+    }
+    json!({
+        "dry_run": dry,
+        "include_optional": include_optional,
+        "total_files": total_files,
+        "total_bytes": total_bytes,
+        "optional_files_skipped": skipped_files,
+        "optional_bytes_skipped": skipped_bytes,
+        "rules": rows,
+    })
+}
+
+/// Human-readable report of what would be (or is about to be) reclaimed.
+pub fn print_report(reports: &[RuleReport], dry: bool, include_optional: bool) {
     let mut t = Table::new();
     t.load_preset(UTF8_FULL_CONDENSED);
     t.set_header(vec![
@@ -42,11 +96,11 @@ pub fn report(dry: bool, include_optional: bool) -> (Vec<(String, u64)>, Vec<std
     let mut total_files = 0usize;
     let mut total_bytes = 0u64;
     let mut skipped_optional = 0usize;
-    for r in &reports {
+    for r in reports {
         if r.findings.is_empty() {
             continue;
         }
-        let selected = r.rule.default_apply || include_optional;
+        let selected = is_selected(r, include_optional);
         let apply_cell = if r.rule.default_apply {
             "default"
         } else if include_optional {
@@ -72,7 +126,7 @@ pub fn report(dry: bool, include_optional: bool) -> (Vec<(String, u64)>, Vec<std
 
     if total_files == 0 && skipped_optional == 0 {
         println!("No junk found in the known-safe locations. Nice and tidy.");
-        return (Vec::new(), Vec::new());
+        return;
     }
     println!("{t}");
     println!();
@@ -91,20 +145,6 @@ pub fn report(dry: bool, include_optional: bool) -> (Vec<(String, u64)>, Vec<std
         println!("This was a DRY RUN. Nothing was deleted. Re-run with --apply to clean.");
         println!("Use `clean rules list` to see why each location is considered safe.");
     }
-
-    // Only the selected rules contribute targets and authorized bases.
-    let selected_reports = reports
-        .iter()
-        .filter(|r| r.rule.default_apply || include_optional);
-    let bases: Vec<std::path::PathBuf> = selected_reports
-        .clone()
-        .map(|r| std::path::PathBuf::from(&r.base))
-        .collect();
-    let targets: Vec<(String, u64)> = selected_reports
-        .flat_map(|r| r.findings.iter())
-        .map(|f| (f.record.path.clone(), f.record.size))
-        .collect();
-    (targets, bases)
 }
 
 /// `clean rules list`
@@ -140,4 +180,108 @@ pub fn list_rules() {
     println!("{t}");
     println!("Match: glob = by pattern; zerobyte/brokenshortcut/emptydir = predicate.");
     println!("Apply: default rules run on `clean junk`; opt-in rules need `clean junk --all`.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clean_core::rules::{JunkCategory, JunkFinding, JunkRule, MatchPredicate, RiskTier};
+    use clean_core::types::FileRecord;
+
+    // Synthetic reports: evaluating the real rule pack walks the whole
+    // machine's temp/cache trees, which is slow and environment-dependent.
+    fn rule(id: &str, default_apply: bool) -> JunkRule {
+        JunkRule {
+            id: id.into(),
+            category: if default_apply {
+                JunkCategory::Temp
+            } else {
+                JunkCategory::Trace
+            },
+            risk: RiskTier::Safe,
+            rationale: "test".into(),
+            base: "%TEMP%".into(),
+            include: vec!["*".into()],
+            min_age_days: 1,
+            predicate: MatchPredicate::default(),
+            default_apply,
+        }
+    }
+
+    fn report(id: &str, default_apply: bool, sizes: &[u64]) -> RuleReport {
+        let findings: Vec<JunkFinding> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &size)| JunkFinding {
+                record: FileRecord {
+                    id: i as u64,
+                    path: format!("C:\\tmp\\{id}\\f{i}"),
+                    name: format!("f{i}"),
+                    ext: None,
+                    size,
+                    created: 0,
+                    modified: 0,
+                    accessed: 0,
+                    is_dir: false,
+                    attributes: 0,
+                },
+                rule_id: id.into(),
+                category: JunkCategory::Temp,
+                risk: RiskTier::Safe,
+            })
+            .collect();
+        RuleReport {
+            rule: rule(id, default_apply),
+            base: format!("C:\\tmp\\{id}"),
+            bytes: sizes.iter().sum(),
+            findings,
+        }
+    }
+
+    fn fixture() -> Vec<RuleReport> {
+        vec![
+            report("temp", true, &[100, 200]),
+            report("empty-rule", true, &[]),
+            report("browser-history", false, &[1000]),
+        ]
+    }
+
+    #[test]
+    fn json_counts_default_rules_and_parks_opt_in() {
+        let v = to_json(&fixture(), false, true);
+        assert_eq!(v["dry_run"], true);
+        assert_eq!(v["total_files"], 2);
+        assert_eq!(v["total_bytes"], 300);
+        assert_eq!(v["optional_files_skipped"], 1);
+        assert_eq!(v["optional_bytes_skipped"], 1000);
+        let rows = v["rules"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "rules without findings are omitted");
+        assert_eq!(rows[0]["id"], "temp");
+        assert_eq!(rows[0]["selected"], true);
+        assert_eq!(rows[0]["apply"], "default");
+        assert_eq!(rows[0]["risk"], "safe");
+        assert_eq!(rows[1]["id"], "browser-history");
+        assert_eq!(rows[1]["selected"], false);
+        assert_eq!(rows[1]["apply"], "opt-in");
+
+        let (targets, bases) = targets_and_bases(&fixture(), false);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(bases.len(), 2, "one base per selected rule");
+    }
+
+    #[test]
+    fn include_optional_selects_everything() {
+        let v = to_json(&fixture(), true, false);
+        assert_eq!(v["dry_run"], false);
+        assert_eq!(v["total_files"], 3);
+        assert_eq!(v["total_bytes"], 1300);
+        assert_eq!(v["optional_files_skipped"], 0);
+        assert!(v["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["selected"] == true));
+        let (targets, _) = targets_and_bases(&fixture(), true);
+        assert_eq!(targets.len(), 3);
+    }
 }
