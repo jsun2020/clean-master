@@ -67,23 +67,10 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// Undo manifests live in a stable per-user location, independent of cwd:
-/// %LOCALAPPDATA% on Windows, ~/Library/Application Support on macOS.
+/// Undo manifests live in a stable per-user location, independent of cwd,
+/// shared with the CLI so either one can undo the other's cleanup.
 fn manifest_dir() -> PathBuf {
-    let base = if cfg!(windows) {
-        std::env::var("LOCALAPPDATA").map(PathBuf::from).ok()
-    } else if cfg!(target_os = "macos") {
-        std::env::var("HOME")
-            .map(|h| PathBuf::from(h).join("Library").join("Application Support"))
-            .ok()
-    } else {
-        std::env::var("HOME")
-            .map(|h| PathBuf::from(h).join(".local").join("share"))
-            .ok()
-    };
-    let dir = base.unwrap_or_else(std::env::temp_dir).join("CleanMaster");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+    clean_core::safety::data_dir()
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, label: &str, seen: u64) {

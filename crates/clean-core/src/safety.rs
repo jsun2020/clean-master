@@ -318,7 +318,9 @@ pub fn delete_dirs_permanently(
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| path.clone());
         let result = match std::fs::symlink_metadata(&abs) {
-            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&abs).map_err(|e| e.to_string()),
+            Ok(meta) if meta.is_dir() => {
+                remove_tree_fast(Path::new(&abs)).map_err(|e| e.to_string())
+            }
             Ok(_) => Err("not a directory".into()),
             Err(e) => Err(e.to_string()),
         };
@@ -336,6 +338,228 @@ pub fn delete_dirs_permanently(
             Err(e) => outcome.failed.push((path.clone(), e)),
         }
         progress(i + 1);
+    }
+    outcome
+}
+
+/// Per-user home for undo manifests, the operations log and caches, shared
+/// by the CLI and the GUI so either can undo what the other did:
+/// `%LOCALAPPDATA%\CleanMaster` on Windows,
+/// `~/Library/Application Support/CleanMaster` on macOS.
+pub fn data_dir() -> PathBuf {
+    let base = if cfg!(windows) {
+        std::env::var("LOCALAPPDATA").map(PathBuf::from).ok()
+    } else if cfg!(target_os = "macos") {
+        std::env::var("HOME")
+            .map(|h| PathBuf::from(h).join("Library").join("Application Support"))
+            .ok()
+    } else {
+        std::env::var("HOME")
+            .map(|h| PathBuf::from(h).join(".local").join("share"))
+            .ok()
+    };
+    let dir = base.unwrap_or_else(std::env::temp_dir).join("CleanMaster");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Every entry of one directory tree, split by how it must be removed.
+#[derive(Default)]
+struct TreeLists {
+    files: Vec<PathBuf>,
+    /// Symlinks and junctions: removed as links, NEVER followed. A pnpm
+    /// `node_modules` is full of junctions into the shared store; following
+    /// one would delete another project's dependencies.
+    links: Vec<PathBuf>,
+    /// (depth, dir) - removed deepest first once they are empty.
+    dirs: Vec<(usize, PathBuf)>,
+}
+
+fn collect_tree(dir: &Path, depth: usize, out: &std::sync::Mutex<TreeLists>) {
+    use rayon::prelude::*;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let (mut files, mut links, mut subdirs) = (Vec::new(), Vec::new(), Vec::new());
+    for entry in entries.flatten() {
+        // DirEntry::file_type comes from the enumeration itself on Windows:
+        // no per-file stat (LL-021: per-file syscalls are ruinous under EDR).
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            links.push(entry.path());
+        } else if ft.is_dir() {
+            subdirs.push(entry.path());
+        } else {
+            files.push(entry.path());
+        }
+    }
+    {
+        let mut lists = out.lock().expect("tree lists lock");
+        lists.files.extend(files);
+        lists.links.extend(links);
+        lists
+            .dirs
+            .extend(subdirs.iter().map(|d| (depth, d.clone())));
+    }
+    subdirs
+        .par_iter()
+        .for_each(|d| collect_tree(d, depth + 1, out));
+}
+
+/// Remove a file, clearing the read-only attribute if that is what blocks it
+/// (Windows refuses to delete read-only files; package caches have many).
+fn remove_file_force(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let meta = std::fs::symlink_metadata(path)?;
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                std::fs::set_permissions(path, perms)?;
+                std::fs::remove_file(path)
+            } else {
+                Err(e)
+            }
+        }
+        other => other,
+    }
+}
+
+/// Remove a symlink or junction itself. Directory links (junctions, dir
+/// symlinks) need `remove_dir`, file symlinks `remove_file`; neither call
+/// follows the link.
+fn remove_link(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_dir(path).or_else(|_| std::fs::remove_file(path))
+}
+
+/// Remove one filesystem entry of any kind: a link as a link, a directory
+/// tree via `remove_tree_fast`, a file (read-only or not).
+pub fn remove_any(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        remove_link(path)
+    } else if meta.is_dir() {
+        remove_tree_fast(path)
+    } else {
+        remove_file_force(path)
+    }
+}
+
+/// Delete a directory tree with parallel file removal. Under corporate EDR
+/// every delete pays a per-file scanning hook, so deleting from many threads
+/// hides that latency where `remove_dir_all` pays it serially. Symlinks and
+/// junctions are removed as links and never followed. Anything the fast
+/// path could not remove (locked files, odd ACLs) is retried with
+/// `remove_dir_all`, whose error is returned so callers see the real reason.
+pub fn remove_tree_fast(root: &Path) -> std::io::Result<()> {
+    use rayon::prelude::*;
+    let meta = std::fs::symlink_metadata(root)?;
+    if meta.file_type().is_symlink() {
+        return remove_link(root);
+    }
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a directory",
+        ));
+    }
+    let lists = std::sync::Mutex::new(TreeLists::default());
+    collect_tree(root, 1, &lists);
+    let mut lists = lists.into_inner().expect("tree lists lock");
+
+    lists.files.par_iter().for_each(|f| {
+        let _ = remove_file_force(f);
+    });
+    lists.links.par_iter().for_each(|l| {
+        let _ = remove_link(l);
+    });
+    // Deepest level first; directories on one level are independent.
+    lists.dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
+    for level in lists.dirs.chunk_by(|a, b| a.0 == b.0) {
+        level.par_iter().for_each(|(_, d)| {
+            let _ = std::fs::remove_dir(d);
+        });
+    }
+    match std::fs::remove_dir(root) {
+        Ok(()) => Ok(()),
+        Err(_) if std::fs::symlink_metadata(root).is_err() => Ok(()),
+        // Something survived: let the standard implementation try once more
+        // and surface its error (usually "in use by another process").
+        Err(_) => std::fs::remove_dir_all(root),
+    }
+}
+
+/// Remove entries that hold no data - empty directories and zero-byte files -
+/// directly instead of through the Recycle Bin. Recycling them costs a shell
+/// transaction per entry and buys nothing (there is no content to restore):
+/// on 2026-09-20 recycling 23.5k empty temp folders took over an hour.
+///
+/// Every entry is re-checked at delete time: `remove_dir` refuses a directory
+/// that is no longer empty, and a file is removed only while it is still
+/// zero bytes, so anything that gained content since the scan is left alone.
+/// Links are never touched. Deepest paths go first so an emptied child cannot
+/// block its parent. Recorded as `Permanent` (audit only; nothing to undo).
+pub fn remove_empty_entries(
+    paths: &[(String, u64)],
+    manifest: &mut ActionManifest,
+    mut progress: impl FnMut(usize),
+) -> ApplyOutcome {
+    use rayon::prelude::*;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut ordered: Vec<(usize, &String)> = paths
+        .iter()
+        .map(|(p, _)| (Path::new(p).components().count(), p))
+        .collect();
+    ordered.sort_by_key(|o| std::cmp::Reverse(o.0));
+
+    let mut outcome = ApplyOutcome {
+        deleted: 0,
+        bytes: 0,
+        failed: Vec::new(),
+    };
+    let mut done = 0usize;
+    for level in ordered.chunk_by(|a, b| a.0 == b.0) {
+        let results: Vec<(String, Result<(), String>)> = level
+            .par_iter()
+            .map(|(_, path)| {
+                let abs = std::path::absolute(path.as_str())
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| (*path).clone());
+                let result = match std::fs::symlink_metadata(&abs) {
+                    Ok(m) if m.file_type().is_symlink() => Err("reparse point (skipped)".into()),
+                    Ok(m) if m.is_dir() => std::fs::remove_dir(&abs)
+                        .map_err(|_| "folder is no longer empty".to_string()),
+                    Ok(m) if m.len() == 0 => {
+                        remove_file_force(Path::new(&abs)).map_err(|e| e.to_string())
+                    }
+                    Ok(_) => Err("file is no longer empty".into()),
+                    Err(e) => Err(e.to_string()),
+                };
+                (abs, result)
+            })
+            .collect();
+        for (abs, result) in results {
+            match result {
+                Ok(()) => {
+                    outcome.deleted += 1;
+                    manifest.actions.push(Action {
+                        from: abs,
+                        disposition: Disposition::Permanent,
+                        size: 0,
+                        at_unix: now,
+                    });
+                }
+                Err(e) => outcome.failed.push((abs, e)),
+            }
+        }
+        done += level.len();
+        progress(done);
     }
     outcome
 }
@@ -821,5 +1045,110 @@ mod tests {
         let dir2 = tempfile::tempdir().unwrap();
         newer.save(dir2.path()).unwrap();
         assert!(ActionManifest::latest_restorable_in(dir2.path()).is_none());
+    }
+
+    fn write_file(path: &Path, bytes: usize) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, vec![7u8; bytes]).unwrap();
+    }
+
+    #[test]
+    fn remove_tree_fast_deletes_nested_tree_including_readonly_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("node_modules");
+        for i in 0..40 {
+            write_file(&root.join(format!("pkg{i}")).join("lib").join("a.js"), 100);
+        }
+        let ro = root.join("pkg0").join("readonly.bin");
+        write_file(&ro, 10);
+        let mut perms = std::fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro, perms).unwrap();
+
+        remove_tree_fast(&root).unwrap();
+        assert!(!root.exists());
+        assert!(dir.path().exists(), "only the tree itself is removed");
+    }
+
+    #[test]
+    fn remove_tree_fast_refuses_a_plain_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("x.txt");
+        write_file(&f, 5);
+        assert!(remove_tree_fast(&f).is_err());
+        assert!(f.exists());
+    }
+
+    /// The safety-critical case: pnpm links node_modules into a shared
+    /// store with junctions. Deleting the tree must remove the junction and
+    /// leave the store (the junction's target) untouched.
+    #[cfg(windows)]
+    #[test]
+    fn remove_tree_fast_never_follows_junctions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store").join("pkg");
+        write_file(&store.join("index.js"), 321);
+        let root = dir.path().join("proj").join("node_modules");
+        std::fs::create_dir_all(&root).unwrap();
+        let link = root.join("pkg");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&store)
+            .output()
+            .expect("mklink");
+        assert!(status.status.success(), "junction creation failed");
+        assert!(link.join("index.js").exists(), "junction resolves");
+
+        remove_tree_fast(&root).unwrap();
+        assert!(!root.exists(), "tree with the junction is gone");
+        assert!(
+            store.join("index.js").is_file(),
+            "junction target must survive"
+        );
+    }
+
+    #[test]
+    fn remove_empty_entries_only_removes_what_is_still_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty_parent = dir.path().join("a");
+        let empty_child = empty_parent.join("b");
+        std::fs::create_dir_all(&empty_child).unwrap();
+        let regrown = dir.path().join("regrown");
+        std::fs::create_dir_all(&regrown).unwrap();
+        write_file(&regrown.join("new.txt"), 3); // gained content after the scan
+        let zero = dir.path().join("zero.tmp");
+        write_file(&zero, 0);
+        let grown_file = dir.path().join("grown.tmp");
+        write_file(&grown_file, 9); // was zero bytes at scan time
+
+        let targets: Vec<(String, u64)> =
+            [&empty_parent, &empty_child, &regrown, &zero, &grown_file]
+                .iter()
+                .map(|p| (p.display().to_string(), 0))
+                .collect();
+        let mut m = ActionManifest::new();
+        let out = remove_empty_entries(&targets, &mut m, |_| {});
+
+        assert!(
+            !empty_child.exists() && !empty_parent.exists(),
+            "deepest first"
+        );
+        assert!(!zero.exists());
+        assert!(regrown.join("new.txt").is_file(), "non-empty dir kept");
+        assert!(grown_file.is_file(), "non-empty file kept");
+        assert_eq!(out.deleted, 3);
+        assert_eq!(out.failed.len(), 2);
+        assert!(m
+            .actions
+            .iter()
+            .all(|a| a.disposition == Disposition::Permanent));
+    }
+
+    #[test]
+    fn data_dir_is_shared_and_created() {
+        let d = data_dir();
+        assert!(d.ends_with("CleanMaster"));
+        assert!(d.is_dir());
     }
 }

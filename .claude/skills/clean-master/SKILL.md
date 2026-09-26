@@ -1,6 +1,6 @@
 ---
 name: clean-master
-description: AI-assisted disk cleanup driven through the Clean Master `clean` CLI. Use when the user is low on disk space, says "free up space", "clean my drive / C: is full", "clean up junk / node_modules / duplicates", or invokes /clean-master. Surveys in dry-run (via the cheap clean-master-haiku subagent), shows ONE plan, applies only what the user approves, reports the undo manifest.
+description: AI-assisted disk cleanup driven through the Clean Master `clean` CLI. Use when the user is low on disk space, says "free up space", "clean my drive / C: is full", "clean up junk / caches / node_modules / installers / duplicates", or invokes /clean-master. Surveys in dry-run (via the cheap clean-master-haiku subagent), shows ONE plan, applies only what the user approves, reports free space before/after and the undo manifest.
 ---
 
 # Clean Master - AI-assisted cleanup
@@ -12,118 +12,119 @@ other way.
 
 ## Safety contract (non-negotiable)
 
-- **Dry-run is the default and the survey stays dry-run.** The subagent is
-  forbidden to use `--apply`. Only YOU run `--apply --yes`, and only for a batch
-  the user approved in this conversation.
-- **Recycle Bin by default.** Use `--permanent` only if the user explicitly asks
-  for it after you told them it cannot be undone. Never for `junk` or `dupes`.
-- **Opt-in privacy traces (`junk --all`) need their own explicit yes.** Never
-  bundle them into a general "clean everything" approval.
-- **Deletions go through `clean` only.** No `Remove-Item`, `rm`, `del`, no
-  hand-edited paths. `dev` deletions use exact `--delete <path>` values copied
-  from the survey JSON (or `--recommended`), never guessed paths.
-- **Stop and report after a command fails twice.** Do not improvise around the
-  tool.
+- **The survey stays dry-run.** The subagent is forbidden every apply flag.
+  Only YOU run `--apply --yes`, and only for batches approved in this
+  conversation.
+- **Irreversible actions are named as such before approval.** Caches are
+  removed permanently (their owners rebuild them); `dev --permanent` cannot be
+  undone; emptying the Recycle Bin is permanent AND ends undo for every
+  earlier recycled cleanup. Everything else goes to the Recycle Bin.
+- **Opt-in batches need their own explicit yes**: privacy traces
+  (`junk --all`), expensive caches (models, browsers, Maven/Go/NuGet repos),
+  emptying the Recycle Bin. Never bundle them into "clean everything".
+- **Deletions go through `clean` only.** No `Remove-Item`, `rm`, `del`.
+  `dev` deletions use exact `--delete <path>` values from the survey JSON
+  (or `--recommended`); `caches` uses `--only <ids>` from the survey.
+- **One heavy command at a time, and no probing while it runs.** On
+  2026-09-20 a junk apply and a dev apply ran in parallel while recursive
+  `Get-ChildItem` probes enumerated the Recycle Bin: the machine stopped
+  responding and the dev batch deleted nothing. Run applies strictly one
+  after another; check progress only by waiting for the command to finish.
+- **The user's whitelist is honored by the tool** (`clean whitelist`); report
+  whitelisted items as skipped, never work around them.
+- **Stop and report after a command fails twice.**
 
 ## Step 0 - Locate the tool
 
-Resolve the binary in this order and verify with `--version`:
+Resolve and verify with `--version`: `$env:CLEAN_MASTER_BIN`, then `clean` on
+PATH, then `<repo>\target\release\clean.exe`. If none works, tell the user to
+run `cargo install --path crates/clean-cli` in the clean-cli repo and stop.
 
-1. `$env:CLEAN_MASTER_BIN` if set
-2. `clean` on PATH (installed via `cargo install --path crates/clean-cli`)
-3. `C:\Users\<user>\.claude-project\clean-cli\target\release\clean.exe`
-
-If none works, tell the user how to install it (`cargo install --path crates/clean-cli`
-inside the clean-cli repo) and stop.
-
-Record free space before starting (PowerShell):
+Record free space:
 
 ```powershell
-Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}, @{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}}
+Get-PSDrive -PSProvider FileSystem | Where-Object Free | Select-Object Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
 ```
 
-## Step 1 - Scope (one short question, or sensible defaults)
+If free space is under ~2 GB, say so first: the fastest safe wins are then
+the Recycle Bin (if it holds data) and caches, which need no rescan.
 
-Decide the survey roots. Defaults when the user gave none:
+## Step 1 - Scope (one short question, or defaults)
 
-- `DEV_ROOTS`: the user's profile folder (`$env:USERPROFILE`). Add any project
-  folders the user mentions (e.g. `D:\Projects`).
-- `DUPES_ROOT`: only if the user mentions duplicates/photos/downloads; default
-  none (a whole-drive dupes scan is slow).
-- `ANALYZE_ROOT`: the full drive (`C:\`) only if the user asks "where did the
-  space go"; otherwise none.
+- `DEV_ROOTS`: `$env:USERPROFILE` plus any project folders the user names.
+- `DUPES_ROOT`: only if the user mentions duplicates/photos/downloads.
+- `ANALYZE_ROOT`: only if the user asks where the space went.
 
-Ask at most one question, and only when the answer changes the plan materially
-(e.g. the user has a separate projects drive). Otherwise proceed with defaults
-and say what you assumed.
+Ask at most one question, and only when it changes the plan materially.
 
 ## Step 2 - Survey (delegate to the Haiku subagent)
 
-Dispatch the `clean-master-haiku` agent with:
-
-- `CLEAN_BIN`, `DEV_ROOTS`, optional `DUPES_ROOT`, optional `ANALYZE_ROOT`
-- the reminder that it is dry-run only and must return the JSON plan contract
-
-Wait for its JSON. Do not run the survey commands yourself in parallel.
+Dispatch `clean-master-haiku` with `CLEAN_BIN`, `DEV_ROOTS`, optional roots,
+and `SCRATCH` (your scratchpad directory). Wait for its JSON plan. Do not run
+survey commands yourself in parallel.
 
 ## Step 3 - Present ONE plan
 
-Render the plan as a table, biggest batch first, sizes in GiB/MiB:
+Table, biggest batch first, sizes in GiB/MiB:
 
-| # | Batch | Reclaimable | Items | Risk | Undo | Command |
-|---|-------|-------------|-------|------|------|---------|
+| # | Batch | Reclaimable | Items | Undo | Command |
+|---|-------|-------------|-------|------|---------|
 
-Below the table:
+Below it:
 
-- For `dev-active`, list the artifact paths with last-used age so the user can
-  pick (these belong to projects touched recently).
-- If `where_the_space_went` is present, show the top folders/files as
-  information only ("the tool will not delete these; you decide").
-- State the total reclaimable (excluding opt-in traces).
+- `caches-default` / `caches-optin`: list the cache ids with sizes and the
+  cleaner (tool command or direct removal) and each opt-in cache's note.
+- `dev-active`: the artifact paths with last-used age.
+- Dev batches over 50,000 files: explain the choice - `--permanent` (minutes,
+  regenerable, no undo) or `--recycle` (can take an hour or more on this kind
+  of machine, and the data keeps using disk until the bin is emptied).
+- `system_report` (hibernation file, Windows.old, update caches, WinSxS):
+  information only - the user runs those elevated commands if they want.
+- Total reclaimable excluding opt-in batches.
 
-Then ask which batches to apply. Use AskUserQuestion with multi-select over the
-batch ids (junk-default, dev-recommended, dev-active, dupes, junk-optional).
-`junk-optional` must be labeled as privacy traces / opt-in.
+Ask with AskUserQuestion (multi-select) which batches to apply; label opt-in
+and permanent batches as such. For big dev batches ask the permanent/recycle
+question in the same prompt.
 
 ## Step 4 - Apply approved batches
 
-For each approved batch, run its command from the plan exactly, one at a time,
-in this order: junk-default, dev-recommended, dev-active, dupes, junk-optional.
-Every command ends in `--apply --yes --json`. Parse the JSON; keep
-`apply.deleted`, `apply.bytes`, `apply.failed`, `apply.manifest`.
+From the fixed working directory `$env:USERPROFILE\.clean-master` (create it),
+strictly one at a time, in this order:
 
-Run every apply from one fixed working directory, `$env:USERPROFILE\.clean-master`
-(create it if missing): undo manifests are written to the working directory,
-so keeping them in one place lets a plain `clean undo` run there find the
-newest one. The JSON reports each manifest as an absolute path anyway.
+1. junk-default  2. caches-default  3. dev-recommended  4. dev-active
+5. installers  6. dupes  7. caches-optin  8. junk-optional
+9. recycle-bin (last: it ends undo for everything recycled above)
 
-Large `dev` batches can take minutes when recycling (the shell touches every
-file). Use a 10-minute timeout. If the user asks for speed, explain that
-`--permanent` skips the Recycle Bin and cannot be undone, and use it only after
-they confirm.
+Use each batch's command exactly, add `--permanent` or `--recycle` to dev
+commands per the user's answer. Every command ends in `--json`. Parse
+`apply.deleted`, `apply.bytes`, `apply.failed`, `apply.skipped`,
+`apply.manifest`, `apply.free_after` (caches: `apply.results[]`,
+`apply.reclaimed_bytes`). Allow up to 10 minutes per command.
 
 ## Step 5 - Report
 
-- Free space before -> after (re-run the PowerShell line).
-- Per batch: reclaimed bytes, items, failures (in use / locked).
-- The undo manifest path(s) and the exact restore command:
-  `clean undo --manifest "<path>"` (Recycle Bin batches only).
-- What was left untouched and why (opt-in traces not approved, `dev-active`
-  items the user kept, biggest folders from the analysis).
+- Free space before -> after (the tool's `free_before`/`free_after`, or the
+  PowerShell line).
+- Per batch: reclaimed bytes, items, failures (in use) and skips (whitelisted,
+  protected by Git, app busy).
+- Recycle Bin batches: the undo manifest and `clean undo --manifest "<path>"`.
+- What was left and why, plus the system report commands if relevant.
+- `clean history` shows the log of every cleanup afterwards.
 
-Keep the report short; the numbers are the content.
-
-## Command reference (all dry-run unless `--apply`)
+## Command reference (all dry-run unless `--apply` / `--empty-recycle-bin`)
 
 ```
-clean junk --json                          # known-safe system junk
-clean junk --json --all                    # + opt-in privacy traces
-clean dev "<root>" --json                  # regenerable build artifacts
-clean dev "<root>" --apply --yes --json --recommended
-clean dev "<root>" --apply --yes --json --delete "<path>" [--delete "<path>" ...]
-clean dupes "<root>" --json --top 15       # one copy always kept
+clean junk --json [--all]
+clean caches --json [--all] [--only id1,id2]
+clean installers --json [--older-than 7] [--delete <path>]...
+clean sys --json                         # report; --empty-recycle-bin --yes to empty
+clean dev "<root>" --json
+clean dev "<root>" --apply --yes --json (--recommended | --delete "<path>"...) [--permanent | --recycle]
+clean dupes "<root>" --json --top 15
 clean scan "<root>" --json -o session.json && clean analyze --json -s session.json --top 15
-clean undo --manifest "<clean-undo-*.json>"
+clean undo [--manifest "<clean-undo-*.json>"]   # newest restorable by default
+clean history [--json]
+clean whitelist [--add <path-or-glob>] [--remove <entry>]
 ```
 
 `--json --apply` without `--yes` is refused by the tool on purpose.

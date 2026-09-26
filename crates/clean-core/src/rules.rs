@@ -63,6 +63,16 @@ pub enum MatchPredicate {
     EmptyDir,
 }
 
+impl MatchPredicate {
+    /// True when every match holds no data (empty folders, zero-byte files).
+    /// Such findings are removed directly instead of via the Recycle Bin:
+    /// there is nothing to restore, and recycling costs a shell transaction
+    /// per entry (see `safety::remove_empty_entries`).
+    pub fn holds_no_data(&self) -> bool {
+        matches!(self, MatchPredicate::ZeroByte | MatchPredicate::EmptyDir)
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -474,6 +484,14 @@ mod tests {
         assert!(!flagged.contains(&"outer".to_string()));
         // The base directory itself is never flagged.
         assert!(findings.iter().all(|f| Path::new(&f.record.path) != base));
+    }
+
+    #[test]
+    fn only_data_free_predicates_skip_the_recycle_bin() {
+        assert!(MatchPredicate::EmptyDir.holds_no_data());
+        assert!(MatchPredicate::ZeroByte.holds_no_data());
+        assert!(!MatchPredicate::Glob.holds_no_data());
+        assert!(!MatchPredicate::BrokenShortcut.holds_no_data());
     }
 
     #[test]

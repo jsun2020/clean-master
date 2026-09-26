@@ -86,23 +86,40 @@ clean junk --apply            # move it to the Recycle Bin (asks confirmation)
 clean dupes D:\Photos         # find duplicate files (DRY RUN, full BLAKE3 verify)
 clean dupes D:\Photos --apply # recycle redundant copies (one always survives)
 clean dev D:\Projects         # regenerable build artifacts: node_modules, target, venvs (DRY RUN)
-clean dev D:\Projects --apply --recommended          # recycle the ones untouched for 30+ days
-clean dev D:\Projects --apply --delete "D:\Projects\app\node_modules"   # exact paths from the report
-clean undo                    # restore everything from the last apply
+clean dev D:\Projects --apply --recommended          # the ones untouched for 30+ days
+clean dev D:\Projects --apply --delete "D:\Projects\app\node_modules"   # exact paths, no rescan
+clean caches                  # npm/pnpm/pip/uv/cargo/NuGet/Gradle, IDE, app and GPU caches (DRY RUN)
+clean caches --apply --only uv,npm   # uses each tool's own cleaner (`uv cache clean` ...) when installed
+clean installers              # leftover .msi/.msix/.iso/setup .exe in Downloads and Desktop
+clean sys                     # Windows: hibernation file, Windows.old, update caches, Recycle Bin
+clean sys --empty-recycle-bin # recycled files keep using disk until the bin is emptied
+clean undo                    # restore the newest recyclable cleanup (from any directory)
+clean history                 # every cleanup: items, bytes, free space after, undo manifest
+clean whitelist --add "D:\Projects\keep-this"   # never touched by any command
 clean rules list              # every junk rule + why it is safe
 ```
 
 Every report command accepts `--json` for scripts and agents (progress stays on
 stderr, stdout is one JSON document; `--json --apply` requires `--yes`). Apply
-results are embedded as `"apply": {requested, deleted, bytes, failed[], manifest}`.
+results are embedded as `"apply": {requested, deleted, bytes, failed[], skipped[],
+manifest, free_before, free_after}`. Every apply ends with a line such as
+`Free space: 6.6 GiB -> 21.3 GiB (+14.7 GiB)`.
+
+Several of these ideas come from [Mole](https://github.com/tw93/mole) (a macOS
+cleaner; ideas only, no code - Mole is GPL-3.0, this project is MIT), reworked
+for Windows: package managers clean their own caches, empty folders never go
+through the Recycle Bin, big build folders are deleted in parallel (measured
+3.9x faster than `remove_dir_all` under corporate endpoint security), and
+system-level space is reported with Microsoft's own elevated commands.
 
 ### AI-assisted cleanup (`/clean-master`)
 
 The repo ships a Claude Code skill (`.claude/skills/clean-master`) and a Haiku
 subagent (`.claude/agents/clean-master-haiku.md`) that drive the CLI for you:
-the subagent surveys junk, dev artifacts, duplicates and space usage in dry-run
-mode and returns one ranked plan; you approve batches; the skill runs exactly
-those `--apply --yes` commands and reports the undo manifest. Install once:
+the subagent surveys junk, caches, installers, dev artifacts, the Windows
+system report, duplicates and space usage in dry-run mode and returns one
+ranked plan; you approve batches; the skill runs exactly those `--apply --yes`
+commands one at a time and reports free space and the undo manifest. Install once:
 
 ```
 cargo install --path crates/clean-cli          # puts `clean` on PATH
@@ -118,11 +135,22 @@ approve a specific batch, and only through `clean`.
 
 - Dry run is the default everywhere; deletion requires `--apply` plus a typed
   confirmation (`--yes` skips the prompt for scripting).
-- Deletion means Recycle Bin. Every apply writes a `clean-undo-<id>.json`
-  manifest in the working directory; `clean undo` restores from it. The one
-  exception is opt-in: `clean dev --apply --permanent` removes build-artifact
-  folders outright (recycling a 100k-file `node_modules` takes minutes under
-  EDR); it is never the default and the report says it cannot be undone.
+- Deletion means Recycle Bin for anything that holds user data. Every apply
+  writes a `clean-undo-<id>.json` manifest to `%LOCALAPPDATA%\CleanMaster`
+  (shared with the GUI); `clean undo` restores from it, from any directory.
+  Deliberate exceptions, each stated in the confirmation prompt:
+  - empty folders and zero-byte files are removed directly (nothing to restore;
+    recycling 23.5k empty temp folders once took over an hour);
+  - `clean caches` removes cache contents permanently (owners rebuild them);
+  - `clean dev --permanent` removes build folders outright. Without it, a dev
+    selection over 50,000 files is refused rather than silently recycled for
+    an hour: choose `--permanent` or `--recycle` explicitly;
+  - `clean sys --empty-recycle-bin` empties the bin (and ends undo for it).
+- Dev artifacts are only matched next to their project manifest, package
+  manager caches are excluded from the dev scan, and folders holding
+  Git-tracked files or a `.git` are skipped. Symlinks and junctions (pnpm) are
+  removed as links, never followed.
+- The whitelist (`clean whitelist`) is honored by every destructive command.
 - Junk rules only ever match inside their documented base directory and skip
   recently-modified files. Duplicates: full-content BLAKE3 verification, and
   one copy of every group always survives.

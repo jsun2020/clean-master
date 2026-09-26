@@ -5,7 +5,9 @@
 //! two separate invocations.
 
 use crate::fmt::human_bytes;
-use clean_core::devscan::{is_recommended, scan_projects, DevProject};
+use clean_core::devscan::{
+    classify, is_recommended, protection_reasons, scan_projects, DevArtifact, DevProject,
+};
 use clean_core::safety::deletion_allowed;
 use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, CellAlignment, Table};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -151,10 +153,10 @@ pub fn select_targets(
     deletes: &[String],
     recommended: bool,
     now: i64,
-) -> Result<Vec<(String, u64)>, String> {
+) -> Result<Vec<DevArtifact>, String> {
     let all: Vec<_> = projects.iter().flat_map(|p| p.artifacts.iter()).collect();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut chosen: Vec<(String, u64)> = Vec::new();
+    let mut chosen: Vec<DevArtifact> = Vec::new();
     for want in deletes {
         let k = key(want);
         let Some(a) = all.iter().find(|a| key(&a.path) == k) else {
@@ -163,22 +165,119 @@ pub fn select_targets(
             ));
         };
         if seen.insert(k) {
-            chosen.push((a.path.clone(), a.bytes));
+            chosen.push((*a).clone());
         }
     }
     if recommended {
         for a in &all {
             if is_recommended(now, a.last_used_unix) && seen.insert(key(&a.path)) {
-                chosen.push((a.path.clone(), a.bytes));
+                chosen.push((*a).clone());
             }
         }
     }
-    // Artifact directories live in user space; the protected-root guard still
-    // applies (nothing under Windows / Program Files is ever touched).
-    Ok(chosen
+    Ok(chosen)
+}
+
+/// `--delete` paths recognized one by one, without scanning their root
+/// (the dry run that produced them already did). Same catalog rules as the
+/// scan: a path that is not a manifest-backed artifact is an error.
+pub fn classify_paths(deletes: &[String]) -> Result<Vec<DevArtifact>, String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for want in deletes {
+        if !seen.insert(key(want)) {
+            continue;
+        }
+        let a = classify(Path::new(want)).ok_or_else(|| {
+            format!(
+                "--delete {want}: not an artifact (it must be a build/dependency folder next to its project manifest; copy the exact path from `clean dev <root> --json`)"
+            )
+        })?;
+        out.push(a);
+    }
+    Ok(out)
+}
+
+/// Group already-known artifacts into projects for the JSON report of a
+/// targets-only apply (no scan ran).
+pub fn projects_from(artifacts: &[DevArtifact]) -> Vec<DevProject> {
+    let mut by_root: std::collections::BTreeMap<String, Vec<DevArtifact>> = Default::default();
+    for a in artifacts {
+        let root = Path::new(&a.path)
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        by_root.entry(root).or_default().push(a.clone());
+    }
+    by_root
         .into_iter()
-        .filter(|(p, _)| deletion_allowed(Path::new(p), &[]))
-        .collect())
+        .map(|(root, artifacts)| DevProject {
+            name: Path::new(&root)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| root.clone()),
+            total_bytes: artifacts.iter().map(|a| a.bytes).sum(),
+            root,
+            artifacts,
+        })
+        .collect()
+}
+
+/// Above this many files the Recycle Bin is the wrong tool: on the target
+/// EDR machine recycling runs at a few hundred to ~1,000 files/s and the
+/// recycled data still occupies the disk until the bin is emptied. The
+/// 2026-09-20 run of ~1M artifact files never finished.
+pub const RECYCLE_FILE_LIMIT: u64 = 50_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevMode {
+    Recycle,
+    Permanent,
+}
+
+/// Pick how artifacts leave the disk. Explicit flags win; without one, a
+/// large selection is refused with guidance instead of silently taking an
+/// hour (or silently skipping the Recycle Bin).
+pub fn choose_mode(total_files: u64, permanent: bool, recycle: bool) -> Result<DevMode, String> {
+    if permanent {
+        return Ok(DevMode::Permanent);
+    }
+    if recycle || total_files <= RECYCLE_FILE_LIMIT {
+        return Ok(DevMode::Recycle);
+    }
+    Err(format!(
+        "the selected artifacts hold {} files. Recycling that many is very slow on Windows \
+         with endpoint security (roughly 1,000 files/s at best, ~{} min here) and the data keeps \
+         using disk space until the Recycle Bin is emptied. Re-run with --permanent (these \
+         folders are regenerable by a rebuild/reinstall; ~4x faster than Explorer's delete) \
+         or with --recycle to recycle anyway.",
+        total_files,
+        total_files / 1000 / 60 + 1
+    ))
+}
+
+/// Turn the selection into an apply plan: protected roots, Git-tracked
+/// contents and nested repositories are skipped with a reason.
+pub fn build_plan(artifacts: &[DevArtifact], mode: DevMode) -> crate::apply::Plan {
+    let paths: Vec<String> = artifacts.iter().map(|a| a.path.clone()).collect();
+    let reasons = protection_reasons(&paths);
+    let mut plan = crate::apply::Plan::default();
+    for a in artifacts {
+        // Artifact directories live in user space; the protected-root guard
+        // still applies (nothing under Windows / Program Files is touched).
+        if !deletion_allowed(Path::new(&a.path), &[]) {
+            plan.skipped
+                .push((a.path.clone(), "protected: system location".into()));
+        } else if let Some(r) = reasons.get(&a.path) {
+            plan.skipped.push((a.path.clone(), r.clone()));
+        } else {
+            match mode {
+                DevMode::Recycle => plan.recycle.push((a.path.clone(), a.bytes)),
+                DevMode::Permanent => plan.permanent_dirs.push((a.path.clone(), a.bytes)),
+            }
+        }
+    }
+    plan
 }
 
 #[cfg(test)]
@@ -230,7 +329,8 @@ mod tests {
         let projects = fixture(now);
         let p = projects[0].artifacts[0].path.clone();
         let t = select_targets(&projects, std::slice::from_ref(&p), false, now).unwrap();
-        assert_eq!(t, vec![(p, 100)]);
+        assert_eq!(t.len(), 1);
+        assert_eq!((t[0].path.clone(), t[0].bytes), (p, 100));
     }
 
     #[test]
@@ -248,7 +348,53 @@ mod tests {
         let projects = fixture(now);
         let stale = projects[1].artifacts[0].path.clone();
         let t = select_targets(&projects, std::slice::from_ref(&stale), true, now).unwrap();
-        assert_eq!(t, vec![(stale, 500)]);
+        assert_eq!(t.len(), 1);
+        assert_eq!((t[0].path.clone(), t[0].bytes), (stale, 500));
+    }
+
+    #[test]
+    fn large_selections_need_an_explicit_mode() {
+        let big = RECYCLE_FILE_LIMIT + 1;
+        let err = choose_mode(big, false, false).unwrap_err();
+        assert!(
+            err.contains("--permanent") && err.contains("--recycle"),
+            "{err}"
+        );
+        assert_eq!(choose_mode(big, true, false).unwrap(), DevMode::Permanent);
+        assert_eq!(choose_mode(big, false, true).unwrap(), DevMode::Recycle);
+        assert_eq!(
+            choose_mode(RECYCLE_FILE_LIMIT, false, false).unwrap(),
+            DevMode::Recycle,
+            "small selections keep the undoable default"
+        );
+    }
+
+    #[test]
+    fn plan_routes_by_mode_and_skips_protected_roots() {
+        let now = 1_800_000_000;
+        let arts: Vec<DevArtifact> = fixture(now).into_iter().flat_map(|p| p.artifacts).collect();
+        let plan = build_plan(&arts, DevMode::Permanent);
+        assert_eq!(plan.permanent_dirs.len(), 2);
+        assert!(plan.recycle.is_empty());
+        let plan = build_plan(&arts, DevMode::Recycle);
+        assert_eq!(plan.recycle.len(), 2);
+
+        #[cfg(windows)]
+        {
+            let sys = artifact("C:\\Windows\\Temp\\proj\\node_modules", 5, now);
+            let plan = build_plan(&[sys], DevMode::Permanent);
+            assert!(plan.permanent_dirs.is_empty());
+            assert!(plan.skipped[0].1.contains("system location"));
+        }
+    }
+
+    #[test]
+    fn projects_from_groups_by_parent() {
+        let now = 1_800_000_000;
+        let arts: Vec<DevArtifact> = fixture(now).into_iter().flat_map(|p| p.artifacts).collect();
+        let projects = projects_from(&arts);
+        assert_eq!(projects.len(), 2);
+        assert!(projects.iter().all(|p| p.artifacts.len() == 1));
     }
 
     #[test]

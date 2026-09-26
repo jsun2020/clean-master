@@ -1,11 +1,14 @@
 mod analyze;
 mod apply;
+mod caches_cmd;
 mod dev_cmd;
 mod dupes_cmd;
 mod fmt;
+mod installers_cmd;
 mod junk;
 mod mem_cmd;
 mod startup_cmd;
+mod sys_cmd;
 
 use clap::{Parser, Subcommand};
 use clean_core::scanner::{ScanBackend, ScanOptions, WalkBackend};
@@ -115,8 +118,11 @@ enum Cmd {
         #[arg(long)]
         apply: bool,
         /// Remove folders outright instead of recycling (much faster for huge trees; NOT undoable)
-        #[arg(long, requires = "apply")]
+        #[arg(long, requires = "apply", conflicts_with = "recycle")]
         permanent: bool,
+        /// Recycle even when the selection is huge (over 50,000 files it is refused without this or --permanent)
+        #[arg(long, requires = "apply")]
+        recycle: bool,
         /// Skip the confirmation prompt (for scripting)
         #[arg(long, requires = "apply")]
         yes: bool,
@@ -124,9 +130,78 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Clean package-manager, IDE, app and GPU caches (dry run by default; uses each tool's own cleaner when available)
+    Caches {
+        /// Also select opt-in caches (expensive re-downloads: Maven, Go modules, NuGet packages, browsers, models)
+        #[arg(long)]
+        all: bool,
+        /// Only these cache ids, e.g. --only uv,npm,vscode (overrides the default/opt-in split)
+        #[arg(long = "only", value_delimiter = ',')]
+        only: Vec<String>,
+        /// Actually clean the selected caches (permanent: caches are rebuilt by their owners)
+        #[arg(long)]
+        apply: bool,
+        /// Skip the confirmation prompt (for scripting)
+        #[arg(long, requires = "apply")]
+        yes: bool,
+        /// Print the report as JSON on stdout (with --apply, requires --yes)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find leftover installers (msi, msix, iso, setup exe) in Downloads and Desktop (dry run by default)
+    Installers {
+        /// Only list files untouched for at least this many days
+        #[arg(long = "older-than", default_value_t = 7)]
+        older_than: u32,
+        /// Installer path to remove (repeatable; must be listed by the report). Default: all listed.
+        #[arg(long = "delete")]
+        deletes: Vec<String>,
+        /// Move the selected installers to the Recycle Bin
+        #[arg(long)]
+        apply: bool,
+        /// Skip the confirmation prompt (for scripting)
+        #[arg(long, requires = "apply")]
+        yes: bool,
+        /// Print the report as JSON on stdout (with --apply, requires --yes)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report Windows system space (hibernation file, Windows.old, update caches, WinSxS) and empty the Recycle Bin
+    Sys {
+        /// Permanently empty the Recycle Bin on all drives (asks for confirmation)
+        #[arg(long = "empty-recycle-bin")]
+        empty_recycle_bin: bool,
+        /// Skip the confirmation prompt (for scripting)
+        #[arg(long, requires = "empty_recycle_bin")]
+        yes: bool,
+        /// Print the report as JSON on stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show past cleanups: what was deleted, how much, free space after, undo manifest
+    History {
+        /// Number of most recent operations to show
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Print as JSON on stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show or edit the whitelist of paths/globs every destructive command must leave alone
+    Whitelist {
+        /// Add a path (protects everything below it) or a glob such as **\keep\**
+        #[arg(long)]
+        add: Option<String>,
+        /// Remove an entry
+        #[arg(long)]
+        remove: Option<String>,
+        /// Print as JSON on stdout
+        #[arg(long)]
+        json: bool,
+    },
     /// Restore the files recycled by the last apply session
     Undo {
-        /// Undo manifest file (default: newest clean-undo-*.json in the current directory)
+        /// Undo manifest file (default: newest restorable one in %LOCALAPPDATA%\CleanMaster, then the current directory)
         #[arg(long)]
         manifest: Option<PathBuf>,
     },
@@ -246,6 +321,7 @@ fn main() -> ExitCode {
             recommended,
             apply,
             permanent,
+            recycle,
             yes,
             json,
         } => cmd_dev(DevOpts {
@@ -255,9 +331,37 @@ fn main() -> ExitCode {
             recommended,
             apply,
             permanent,
+            recycle,
             yes,
             json,
         }),
+        Cmd::Caches {
+            all,
+            only,
+            apply,
+            yes,
+            json,
+        } => caches_cmd::run(caches_cmd::Args {
+            all,
+            only,
+            apply,
+            yes,
+            json,
+        }),
+        Cmd::Installers {
+            older_than,
+            deletes,
+            apply,
+            yes,
+            json,
+        } => cmd_installers(older_than, deletes, apply, yes, json),
+        Cmd::Sys {
+            empty_recycle_bin,
+            yes,
+            json,
+        } => sys_cmd::run(empty_recycle_bin, yes, json),
+        Cmd::History { limit, json } => cmd_history(limit, json),
+        Cmd::Whitelist { add, remove, json } => cmd_whitelist(add, remove, json),
         Cmd::Undo { manifest } => cmd_undo(manifest),
         Cmd::Rules {
             cmd: RulesCmd::List,
@@ -367,12 +471,12 @@ fn cmd_scan(
 /// Shared tail of every apply-capable command: run the deletion, then render
 /// either the text outcome or the JSON report with the outcome embedded.
 fn finish_apply(
-    targets: Vec<(String, u64)>,
+    command: &str,
+    plan: apply::Plan,
     yes: bool,
-    mode: apply::Mode,
     json_report: Option<serde_json::Value>,
 ) -> Result<(), String> {
-    let report = apply::run(targets, yes, mode)?;
+    let report = apply::run(plan, yes, command)?;
     match json_report {
         Some(mut v) => {
             v["aborted"] = serde_json::Value::Bool(report.is_none());
@@ -383,11 +487,19 @@ fn finish_apply(
             print_json(&v);
         }
         None => match report {
-            Some(r) => apply::print_report(&r, mode),
+            Some(r) => apply::print_report(&r),
             None => println!("Aborted. Nothing was deleted."),
         },
     }
     Ok(())
+}
+
+/// Keep only targets outside protected roots (or under a rule's own base).
+fn allowed(targets: Vec<(String, u64)>, bases: &[PathBuf]) -> Vec<(String, u64)> {
+    targets
+        .into_iter()
+        .filter(|(p, _)| clean_core::safety::deletion_allowed(std::path::Path::new(p), bases))
+        .collect()
 }
 
 fn cmd_junk(do_apply: bool, yes: bool, include_optional: bool, json: bool) -> Result<(), String> {
@@ -410,13 +522,14 @@ fn cmd_junk(do_apply: bool, yes: bool, include_optional: bool, json: bool) -> Re
         return Ok(());
     }
     // Junk findings are authorized only under their own rule bases.
-    let (targets, bases) = junk::targets_and_bases(&reports, include_optional);
-    let targets: Vec<(String, u64)> = targets
-        .into_iter()
-        .filter(|(p, _)| clean_core::safety::deletion_allowed(std::path::Path::new(p), &bases))
-        .collect();
+    let t = junk::targets_and_bases(&reports, include_optional);
+    let plan = apply::Plan {
+        recycle: allowed(t.recycle, &t.bases),
+        empty: allowed(t.empty, &t.bases),
+        ..Default::default()
+    };
     let json_report = json.then(|| junk::to_json(&reports, include_optional, false));
-    finish_apply(targets, yes, apply::Mode::Recycle, json_report)
+    finish_apply("junk", plan, yes, json_report)
 }
 
 fn cmd_dupes(
@@ -436,9 +549,12 @@ fn cmd_dupes(
         }
         return Ok(());
     }
-    let targets = dupes_cmd::deletable_targets(&groups);
+    let plan = apply::Plan {
+        recycle: dupes_cmd::deletable_targets(&groups),
+        ..Default::default()
+    };
     let json_report = json.then(|| dupes_cmd::to_json(&args, &groups, false));
-    finish_apply(targets, yes, apply::Mode::Recycle, json_report)
+    finish_apply("dupes", plan, yes, json_report)
 }
 
 struct DevOpts {
@@ -448,47 +564,170 @@ struct DevOpts {
     recommended: bool,
     apply: bool,
     permanent: bool,
+    recycle: bool,
     yes: bool,
     json: bool,
 }
 
 fn cmd_dev(o: DevOpts) -> Result<(), String> {
     json_needs_yes(o.json, o.apply, o.yes)?;
-    let projects = dev_cmd::scan(&o.path)?;
     let now = junk::now_unix();
-    if !o.json {
-        dev_cmd::print_report(&o.path, &projects, now, !o.apply, o.top);
-    }
-    if !o.apply {
-        if o.json {
-            print_json(&dev_cmd::to_json(&o.path, &projects, now, true));
-        }
-        return Ok(());
-    }
-    if o.deletes.is_empty() && !o.recommended {
+    if o.apply && o.deletes.is_empty() && !o.recommended {
         return Err(
             "--apply needs --delete <path> (repeatable) and/or --recommended to say which artifacts to remove"
                 .into(),
         );
     }
-    let targets = dev_cmd::select_targets(&projects, &o.deletes, o.recommended, now)?;
-    let mode = if o.permanent {
-        apply::Mode::PermanentDirs
+    // Exact paths from an earlier dry run need no rescan of the root: each
+    // is re-verified against the catalog on its own. Only --recommended (and
+    // the dry run itself) must walk the tree.
+    let targets_only = o.apply && !o.recommended;
+    let (projects, targets) = if targets_only {
+        let targets = dev_cmd::classify_paths(&o.deletes)?;
+        (dev_cmd::projects_from(&targets), targets)
     } else {
-        apply::Mode::Recycle
+        let projects = dev_cmd::scan(&o.path)?;
+        if !o.json {
+            dev_cmd::print_report(&o.path, &projects, now, !o.apply, o.top);
+        }
+        if !o.apply {
+            if o.json {
+                print_json(&dev_cmd::to_json(&o.path, &projects, now, true));
+            }
+            return Ok(());
+        }
+        let targets = dev_cmd::select_targets(&projects, &o.deletes, o.recommended, now)?;
+        (projects, targets)
     };
-    let json_report = o
-        .json
-        .then(|| dev_cmd::to_json(&o.path, &projects, now, false));
-    finish_apply(targets, o.yes, mode, json_report)
+    let total_files: u64 = targets.iter().map(|a| a.files).sum();
+    let mode = dev_cmd::choose_mode(total_files, o.permanent, o.recycle)?;
+    let plan = dev_cmd::build_plan(&targets, mode);
+    let json_report = o.json.then(|| {
+        let mut v = dev_cmd::to_json(&o.path, &projects, now, false);
+        v["scope"] =
+            serde_json::Value::String(if targets_only { "targets" } else { "scan" }.into());
+        v
+    });
+    finish_apply("dev", plan, o.yes, json_report)
+}
+
+fn cmd_installers(
+    older_than: u32,
+    deletes: Vec<String>,
+    do_apply: bool,
+    yes: bool,
+    json: bool,
+) -> Result<(), String> {
+    json_needs_yes(json, do_apply, yes)?;
+    let now = junk::now_unix();
+    let roots = clean_core::installers::roots();
+    let files = clean_core::installers::find(&roots, older_than, now);
+    if !json {
+        installers_cmd::print_report(&files, older_than, now, !do_apply);
+    }
+    if !do_apply {
+        if json {
+            print_json(&installers_cmd::to_json(&files, older_than, now, true));
+        }
+        return Ok(());
+    }
+    let plan = apply::Plan {
+        recycle: allowed(installers_cmd::select(&files, &deletes)?, &[]),
+        ..Default::default()
+    };
+    let json_report = json.then(|| installers_cmd::to_json(&files, older_than, now, false));
+    finish_apply("installers", plan, yes, json_report)
+}
+
+fn cmd_history(limit: usize, json: bool) -> Result<(), String> {
+    let ops = clean_core::oplog::read(limit);
+    if json {
+        print_json(&serde_json::json!({
+            "log": clean_core::oplog::log_path().display().to_string(),
+            "operations": ops,
+        }));
+        return Ok(());
+    }
+    if ops.is_empty() {
+        println!(
+            "No cleanups recorded yet ({}).",
+            clean_core::oplog::log_path().display()
+        );
+        return Ok(());
+    }
+    let mut t = comfy_table::Table::new();
+    t.load_preset(comfy_table::presets::UTF8_FULL_CONDENSED);
+    t.set_header(vec![
+        "When",
+        "Command",
+        "Items",
+        "Reclaimed",
+        "Free after",
+        "Undo manifest",
+    ]);
+    let now = junk::now_unix();
+    for op in &ops {
+        let mins = (now - op.at_unix).max(0) / 60;
+        let when = match mins {
+            0..=59 => format!("{mins} min ago"),
+            60..=2879 => format!("{} h ago", mins / 60),
+            _ => format!("{} d ago", mins / 1440),
+        };
+        t.add_row(vec![
+            when,
+            op.command.clone(),
+            format!(
+                "{} (+{} skipped, {} failed)",
+                op.deleted, op.skipped, op.failed
+            ),
+            fmt::human_bytes(op.bytes),
+            op.free_after.map(fmt::human_bytes).unwrap_or_default(),
+            op.manifest.clone().unwrap_or_default(),
+        ]);
+    }
+    println!("{t}");
+    Ok(())
+}
+
+fn cmd_whitelist(add: Option<String>, remove: Option<String>, json: bool) -> Result<(), String> {
+    let file = clean_core::whitelist::file_path();
+    if add.is_some() || remove.is_some() {
+        clean_core::whitelist::edit(&file, add.as_deref(), remove.as_deref())
+            .map_err(|e| format!("could not update {}: {e}", file.display()))?;
+    }
+    let wl = clean_core::whitelist::Whitelist::load();
+    if json {
+        print_json(&serde_json::json!({
+            "file": file.display().to_string(),
+            "entries": wl.entries,
+        }));
+    } else {
+        println!("Whitelist: {}", file.display());
+        if wl.entries.is_empty() {
+            println!("  (empty) - add with: clean whitelist --add <path-or-glob>");
+        }
+        for e in &wl.entries {
+            println!("  {e}");
+        }
+    }
+    Ok(())
 }
 
 fn cmd_undo(manifest: Option<PathBuf>) -> Result<(), String> {
     use clean_core::safety::ActionManifest;
     let path = match manifest {
         Some(p) => p,
-        None => ActionManifest::latest_in(std::path::Path::new("."))
-            .ok_or("no clean-undo-*.json manifest found in the current directory")?,
+        // Shared data dir first (CLI and GUI both write there); the current
+        // directory is where CLI versions before 0.12 left manifests.
+        None => ActionManifest::latest_restorable_in(&clean_core::safety::data_dir())
+            .map(|(p, _)| p)
+            .or_else(|| ActionManifest::latest_in(std::path::Path::new(".")))
+            .ok_or_else(|| {
+                format!(
+                    "no restorable clean-undo-*.json found in {} or the current directory",
+                    clean_core::safety::data_dir().display()
+                )
+            })?,
     };
     let manifest = ActionManifest::load(&path).map_err(|e| e.to_string())?;
     println!(

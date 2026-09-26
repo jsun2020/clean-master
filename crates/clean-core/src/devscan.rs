@@ -163,6 +163,53 @@ fn is_vcs_or_meta(name: &str) -> bool {
     matches!(name, ".git" | ".hg" | ".svn")
 }
 
+/// Trailing path components of package-manager caches. These are not
+/// project artifacts: uv unpacks environments into `uv\cache\archive-v0`,
+/// many carrying a `pyvenv.cfg`, which the 2026-09 survey misreported as 84
+/// virtualenvs (15 GiB) - and walking a 687k-entry cache under EDR costs
+/// minutes. Caches are handled by `clean caches` with each tool's own
+/// command instead.
+const CACHE_ROOT_SUFFIXES: &[&[&str]] = &[
+    &["uv", "cache"],
+    &["pip", "cache"],
+    &["pypoetry", "cache"],
+    &["pnpm", "store"],
+    &["npm-cache"],
+    &["yarn", "cache"],
+    &[".yarn", "cache"],
+    &[".bun", "install", "cache"],
+    &[".cargo", "registry"],
+    &[".cargo", "git"],
+    &[".rustup"],
+    &[".nuget", "packages"],
+    &["nuget", "v3-cache"],
+    &[".gradle", "caches"],
+    &[".gradle", "wrapper"],
+    &[".m2", "repository"],
+    &["go", "pkg", "mod"],
+    &[".conda", "pkgs"],
+    &["anaconda3", "pkgs"],
+    &["miniconda3", "pkgs"],
+    &["ms-playwright"],
+    &[".cache", "huggingface"],
+];
+
+/// True when `path` ends with one of the known cache-root suffixes
+/// (case-insensitive, component-wise).
+fn is_cache_root(path: &Path) -> bool {
+    let comps: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    CACHE_ROOT_SUFFIXES.iter().any(|suffix| {
+        comps.len() >= suffix.len()
+            && comps[comps.len() - suffix.len()..]
+                .iter()
+                .zip(suffix.iter())
+                .all(|(a, b)| a == b)
+    })
+}
+
 fn marker_present_in(dir: &Path, markers: &[&str]) -> bool {
     // Markers beginning with '.' (e.g. ".csproj") are extension matches; the
     // rest are exact file names. One directory read, no per-file stat.
@@ -243,7 +290,7 @@ fn discover(dir: &Path, hits: &mut Vec<Hit>, progress: &(dyn Fn(u64) + Sync), se
         if seen.is_multiple_of(512) {
             progress(*seen);
         }
-        if is_vcs_or_meta(&name) {
+        if is_vcs_or_meta(&name) || is_cache_root(&path) {
             continue;
         }
         if let Some(kind) = match_kind(&path) {
@@ -281,6 +328,160 @@ fn size_of(dir: &Path) -> (u64, u64, i64) {
         }
         Err(_) => (0, 0, 0),
     }
+}
+
+/// Recognize ONE directory as an artifact and size it, without scanning
+/// anything around it. Lets a caller that already knows the exact paths
+/// (from an earlier dry run) delete them without re-walking the whole root:
+/// on 2026-09-20 that rescan of a user profile took ~10 minutes before the
+/// first deletion. The same catalog rules apply (a `node_modules` still
+/// needs its `package.json`), so an arbitrary folder is never accepted.
+pub fn classify(path: &Path) -> Option<DevArtifact> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_dir() || meta.file_type().is_symlink() || is_cache_root(path) {
+        return None;
+    }
+    let kind = match_kind(path)?;
+    let (bytes, files, newest) = size_of(path);
+    Some(DevArtifact {
+        kind_id: kind.id.to_string(),
+        kind_label: kind.label.to_string(),
+        dir_name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        path: path.display().to_string(),
+        bytes,
+        files,
+        restore_hint: kind.restore_hint.to_string(),
+        last_used_unix: newest,
+    })
+}
+
+/// Case-insensitive on Windows (NTFS), exact elsewhere.
+fn path_key(s: &str) -> String {
+    let s = s.replace('\\', "/");
+    let s = s.trim_end_matches('/');
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Nearest ancestor of `dir` (inclusive) that is a Git work tree root.
+fn repo_root_of(
+    dir: &Path,
+    cache: &mut std::collections::HashMap<PathBuf, Option<PathBuf>>,
+) -> Option<PathBuf> {
+    let mut chain = Vec::new();
+    let mut found = None;
+    for anc in dir.ancestors() {
+        if let Some(hit) = cache.get(anc) {
+            found = hit.clone();
+            break;
+        }
+        chain.push(anc.to_path_buf());
+        // `.git` is a directory in a normal clone, a file in a worktree.
+        if anc.join(".git").exists() {
+            found = Some(anc.to_path_buf());
+            break;
+        }
+    }
+    for c in chain {
+        cache.insert(c, found.clone());
+    }
+    found
+}
+
+/// Artifacts that must NOT be deleted even though they match the catalog,
+/// keyed by the input path with a human-readable reason:
+///
+/// * the artifact directory is itself a Git repository (`<dir>\.git`);
+/// * it contains files tracked by the enclosing repository (committed
+///   `bin\` DLLs in legacy .NET projects, vendored `dist\`, ...).
+///
+/// One `git ls-files` per repository, not per artifact (process spawns cost
+/// ~100 ms each under EDR). When git is not installed the tracked-file check
+/// is skipped (artifact detection already requires a project manifest); when
+/// git runs but fails for a repository, its artifacts are protected - an
+/// unanswerable question is not a yes.
+pub fn protection_reasons(paths: &[String]) -> std::collections::HashMap<String, String> {
+    use std::collections::HashMap;
+    let mut reasons: HashMap<String, String> = HashMap::new();
+    let mut repo_cache = HashMap::new();
+    let mut by_repo: BTreeMap<PathBuf, Vec<(String, String)>> = BTreeMap::new(); // repo -> (input, rel)
+    for p in paths {
+        let dir = Path::new(p);
+        if dir.join(".git").exists() {
+            reasons.insert(
+                p.clone(),
+                "protected: the folder is itself a Git repository".into(),
+            );
+            continue;
+        }
+        let Some(parent) = dir.parent() else {
+            continue;
+        };
+        if let Some(repo) = repo_root_of(parent, &mut repo_cache) {
+            if let Ok(rel) = dir.strip_prefix(&repo) {
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                by_repo.entry(repo).or_default().push((p.clone(), rel));
+            }
+        }
+    }
+    for (repo, items) in by_repo {
+        // Chunk pathspecs to stay well under the Windows command-line limit.
+        for chunk in items.chunks(40) {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["ls-files", "-z", "--"])
+                .args(chunk.iter().map(|(_, rel)| rel.as_str()))
+                .output();
+            match out {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return reasons,
+                Err(e) => {
+                    for (input, _) in chunk {
+                        reasons
+                            .insert(input.clone(), format!("protected: could not ask git ({e})"));
+                    }
+                }
+                Ok(o) if !o.status.success() => {
+                    let err = String::from_utf8_lossy(&o.stderr);
+                    let first = err
+                        .lines()
+                        .next()
+                        .unwrap_or("git ls-files failed")
+                        .to_string();
+                    for (input, _) in chunk {
+                        reasons.insert(
+                            input.clone(),
+                            format!("protected: could not ask git ({first})"),
+                        );
+                    }
+                }
+                Ok(o) => {
+                    let tracked: Vec<String> = o
+                        .stdout
+                        .split(|b| *b == 0)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| path_key(&String::from_utf8_lossy(s)))
+                        .collect();
+                    for (input, rel) in chunk {
+                        let prefix = format!("{}/", path_key(rel));
+                        if let Some(first) = tracked.iter().find(|t| t.starts_with(&prefix)) {
+                            reasons.insert(
+                                input.clone(),
+                                format!("protected: contains files tracked by Git (e.g. {first})"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    reasons
 }
 
 /// Discover reclaimable developer artifacts under `root`, grouped by project.
@@ -515,6 +716,112 @@ mod tests {
             .as_secs() as i64;
         assert!(now - a.last_used_unix < 3600);
         assert!(!is_recommended(now, a.last_used_unix));
+    }
+
+    #[test]
+    fn package_manager_caches_are_not_reported_as_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // uv's archive cache: venv-shaped entries with pyvenv.cfg.
+        let archive = root
+            .join("AppData")
+            .join("Local")
+            .join("uv")
+            .join("cache")
+            .join("archive-v0")
+            .join("abc");
+        touch(&archive.join("pyvenv.cfg"), 20);
+        touch(&archive.join("Lib").join("x.py"), 5000);
+        // A real venv elsewhere is still found.
+        touch(&root.join("proj").join(".venv").join("pyvenv.cfg"), 20);
+        touch(
+            &root.join("proj").join(".venv").join("Lib").join("y.py"),
+            100,
+        );
+
+        let projects = scan_projects(root, &|_| {});
+        let paths: Vec<&str> = projects
+            .iter()
+            .flat_map(|p| p.artifacts.iter().map(|a| a.path.as_str()))
+            .collect();
+        assert_eq!(paths.len(), 1, "only the project venv: {paths:?}");
+        assert!(paths[0].contains("proj"));
+        assert!(is_cache_root(
+            &root.join("AppData").join("Local").join("UV").join("Cache")
+        ));
+        assert!(!is_cache_root(&root.join("proj").join("cache")));
+    }
+
+    #[test]
+    fn classify_accepts_only_catalog_backed_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        touch(&root.join("app").join("package.json"), 10);
+        touch(
+            &root.join("app").join("node_modules").join("a").join("i.js"),
+            700,
+        );
+        touch(&root.join("loose").join("node_modules").join("b.js"), 50);
+
+        let a = classify(&root.join("app").join("node_modules")).expect("artifact");
+        assert_eq!(a.kind_id, "node_modules");
+        assert_eq!(a.bytes, 700);
+        assert_eq!(a.files, 1);
+        assert!(
+            classify(&root.join("loose").join("node_modules")).is_none(),
+            "no manifest"
+        );
+        assert!(
+            classify(&root.join("app")).is_none(),
+            "a project is not an artifact"
+        );
+        assert!(classify(&root.join("missing")).is_none());
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn git_tracked_and_repo_artifacts_are_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let proj = repo.join("legacy");
+        touch(&proj.join("App.csproj"), 10);
+        touch(&proj.join("bin").join("vendored.dll"), 400); // committed on purpose
+        touch(&proj.join("obj").join("tmp.cache"), 300); // untracked build output
+        if !git(&repo, &["init", "-q"]) {
+            eprintln!("git not available; skipping");
+            return;
+        }
+        git(&repo, &["config", "user.email", "t@example.com"]);
+        git(&repo, &["config", "user.name", "t"]);
+        assert!(git(
+            &repo,
+            &["add", "legacy/App.csproj", "legacy/bin/vendored.dll"]
+        ));
+        assert!(git(&repo, &["commit", "-q", "-m", "init"]));
+        // An artifact folder that is itself a repository.
+        let nested = dir.path().join("other").join("node_modules");
+        touch(&dir.path().join("other").join("package.json"), 5);
+        std::fs::create_dir_all(nested.join(".git")).unwrap();
+
+        let bin = proj.join("bin").display().to_string();
+        let obj = proj.join("obj").display().to_string();
+        let nm = nested.display().to_string();
+        let reasons = protection_reasons(&[bin.clone(), obj.clone(), nm.clone()]);
+        assert!(reasons[&bin].contains("tracked by Git"), "{reasons:?}");
+        assert!(
+            !reasons.contains_key(&obj),
+            "untracked build output stays deletable"
+        );
+        assert!(reasons[&nm].contains("itself a Git repository"));
     }
 
     #[test]

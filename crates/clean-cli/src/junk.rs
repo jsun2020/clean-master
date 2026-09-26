@@ -23,19 +23,36 @@ fn is_selected(r: &RuleReport, include_optional: bool) -> bool {
     r.rule.default_apply || include_optional
 }
 
-/// The deletable targets and the rule bases they are authorized under.
-/// Only selected rules contribute.
-pub fn targets_and_bases(
-    reports: &[RuleReport],
-    include_optional: bool,
-) -> (Vec<(String, u64)>, Vec<PathBuf>) {
-    let selected = reports.iter().filter(|r| is_selected(r, include_optional));
-    let bases: Vec<PathBuf> = selected.clone().map(|r| PathBuf::from(&r.base)).collect();
-    let targets: Vec<(String, u64)> = selected
-        .flat_map(|r| r.findings.iter())
-        .map(|f| (f.record.path.clone(), f.record.size))
-        .collect();
-    (targets, bases)
+/// Deletable junk, split by how it leaves the disk, plus the rule bases the
+/// targets are authorized under. Only selected rules contribute.
+pub struct JunkTargets {
+    /// Files with content: Recycle Bin (undoable).
+    pub recycle: Vec<(String, u64)>,
+    /// Empty folders and zero-byte files: removed directly (no data).
+    pub empty: Vec<(String, u64)>,
+    pub bases: Vec<PathBuf>,
+}
+
+pub fn targets_and_bases(reports: &[RuleReport], include_optional: bool) -> JunkTargets {
+    let mut out = JunkTargets {
+        recycle: Vec::new(),
+        empty: Vec::new(),
+        bases: Vec::new(),
+    };
+    for r in reports.iter().filter(|r| is_selected(r, include_optional)) {
+        out.bases.push(PathBuf::from(&r.base));
+        let bucket = if r.rule.predicate.holds_no_data() {
+            &mut out.empty
+        } else {
+            &mut out.recycle
+        };
+        bucket.extend(
+            r.findings
+                .iter()
+                .map(|f| (f.record.path.clone(), f.record.size)),
+        );
+    }
+    out
 }
 
 /// Machine-readable junk report (`clean junk --json`). Rules with no findings
@@ -247,6 +264,17 @@ mod tests {
     }
 
     #[test]
+    fn data_free_rules_go_to_direct_removal_not_the_recycle_bin() {
+        let mut empties = report("empty-folders", true, &[0, 0, 0]);
+        empties.rule.predicate = MatchPredicate::EmptyDir;
+        let reports = vec![report("temp", true, &[100]), empties];
+        let t = targets_and_bases(&reports, false);
+        assert_eq!(t.recycle.len(), 1);
+        assert_eq!(t.empty.len(), 3);
+        assert_eq!(t.bases.len(), 2);
+    }
+
+    #[test]
     fn json_counts_default_rules_and_parks_opt_in() {
         let v = to_json(&fixture(), false, true);
         assert_eq!(v["dry_run"], true);
@@ -264,9 +292,9 @@ mod tests {
         assert_eq!(rows[1]["selected"], false);
         assert_eq!(rows[1]["apply"], "opt-in");
 
-        let (targets, bases) = targets_and_bases(&fixture(), false);
-        assert_eq!(targets.len(), 2);
-        assert_eq!(bases.len(), 2, "one base per selected rule");
+        let t = targets_and_bases(&fixture(), false);
+        assert_eq!(t.recycle.len(), 2);
+        assert_eq!(t.bases.len(), 2, "one base per selected rule");
     }
 
     #[test]
@@ -281,7 +309,7 @@ mod tests {
             .unwrap()
             .iter()
             .all(|r| r["selected"] == true));
-        let (targets, _) = targets_and_bases(&fixture(), true);
-        assert_eq!(targets.len(), 3);
+        let t = targets_and_bases(&fixture(), true);
+        assert_eq!(t.recycle.len(), 3);
     }
 }
