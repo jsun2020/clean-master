@@ -615,7 +615,10 @@ mod tests {
         );
         assert_eq!(
             split_uninstall_command(r"C:\Program Files\App\unins000.exe /SILENT"),
-            (r"C:\Program Files\App\unins000.exe".to_string(), "/SILENT".to_string())
+            (
+                r"C:\Program Files\App\unins000.exe".to_string(),
+                "/SILENT".to_string()
+            )
         );
         assert_eq!(
             split_uninstall_command("MsiExec.exe /X{ABC-123}"),

@@ -130,7 +130,7 @@ jobs:
           cat > notes.md <<'EOF'
           Portable builds - unzip and run, nothing is installed.
 
-          - **Windows (x64)**: `clean-master.exe` (Clean Master GUI) + `clean.exe` (CLI). Needs the WebView2 runtime (preinstalled on Windows 10/11).
+          - **Windows (x64)**: `clean-master.exe` (Clean Master GUI, one self-contained exe - the WebView2 loader is embedded, no extra DLL) + `clean.exe` (CLI). Needs the WebView2 runtime (preinstalled on Windows 10/11). Uninstalling an app from App Manager may show a Windows administrator (UAC) prompt.
           - **macOS (Apple Silicon)**: `Clean Master.app`, unsigned - right-click > Open once, or run `xattr -cr "Clean Master.app"` after unzipping.
 
           `.sha256` files contain the checksum of each zip.
