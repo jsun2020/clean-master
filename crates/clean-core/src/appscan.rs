@@ -37,6 +37,9 @@ pub struct InstalledApp {
     /// "unused" | "old" | "bundleware" (any subset, ordered).
     pub flags: Vec<String>,
     pub removal: AppRemoval,
+    /// false when the vendor marks the entry NoRemove (Edge, WebView2 ...):
+    /// Windows itself offers no Uninstall for it, so neither do we.
+    pub removable: bool,
 }
 
 // ------------------------------------------------------------ heuristics --
@@ -202,6 +205,138 @@ pub fn app_bundles_in(dir: &Path) -> Vec<(String, String)> {
     out
 }
 
+// ------------------------------------------------- Windows uninstaller launch --
+
+/// Split a registry `UninstallString` into (program, arguments).
+/// `"C:\x y\setup.exe" --uninstall` -> program without quotes + rest;
+/// unquoted `C:\x\unins000.exe /S` splits after the first `.exe`;
+/// anything else (no .exe, e.g. a .bat or `rundll32`) is routed through
+/// `cmd.exe /C` so it still runs.
+pub fn split_uninstall_command(cmd: &str) -> (String, String) {
+    let s = cmd.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return (rest[..end].to_string(), rest[end + 1..].trim().to_string());
+        }
+    }
+    let lower = s.to_lowercase();
+    if let Some(pos) = lower.find(".exe") {
+        let end = pos + 4;
+        return (s[..end].to_string(), s[end..].trim().to_string());
+    }
+    ("cmd.exe".to_string(), format!("/C {s}"))
+}
+
+/// Launch the vendor uninstaller the way Explorer does (ShellExecute), so a
+/// program that needs administrator rights gets the normal UAC prompt instead
+/// of silently failing under a plain CreateProcess. Blocks until the launched
+/// process exits (or `timeout_ms`), returning its exit code when known.
+/// Err = could not start (UAC declined, file missing, ...).
+pub fn launch_uninstaller(uninstall_string: &str, timeout_ms: u32) -> Result<Option<u32>, String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[repr(C)]
+        struct ShellExecuteInfoW {
+            cb_size: u32,
+            f_mask: u32,
+            hwnd: *mut c_void,
+            verb: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            n_show: i32,
+            h_inst_app: *mut c_void,
+            id_list: *mut c_void,
+            class: *const u16,
+            hkey_class: *mut c_void,
+            hot_key: u32,
+            h_icon: *mut c_void,
+            h_process: *mut c_void,
+        }
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLastError() -> u32;
+            fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
+            fn GetExitCodeProcess(h: *mut c_void, code: *mut u32) -> i32;
+            fn CloseHandle(h: *mut c_void) -> i32;
+        }
+        const SEE_MASK_NOCLOSEPROCESS: u32 = 0x40;
+        // No Windows error box (it would block this worker thread); failures
+        // come back as Err and are shown by the app. UAC prompts are unaffected.
+        const SEE_MASK_FLAG_NO_UI: u32 = 0x400;
+        const SW_SHOWNORMAL: i32 = 1;
+        const WAIT_OBJECT_0: u32 = 0;
+        const STILL_ACTIVE: u32 = 259;
+
+        let (file, params) = split_uninstall_command(uninstall_string);
+        let wide = |s: &str| -> Vec<u16> {
+            std::ffi::OsStr::new(s)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let file_w = wide(&file);
+        let params_w = wide(&params);
+        let mut info = ShellExecuteInfoW {
+            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            f_mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
+            hwnd: std::ptr::null_mut(),
+            verb: std::ptr::null(), // default verb: elevates when the exe demands it
+            file: file_w.as_ptr(),
+            parameters: if params.is_empty() {
+                std::ptr::null()
+            } else {
+                params_w.as_ptr()
+            },
+            directory: std::ptr::null(),
+            n_show: SW_SHOWNORMAL,
+            h_inst_app: std::ptr::null_mut(),
+            id_list: std::ptr::null_mut(),
+            class: std::ptr::null(),
+            hkey_class: std::ptr::null_mut(),
+            hot_key: 0,
+            h_icon: std::ptr::null_mut(),
+            h_process: std::ptr::null_mut(),
+        };
+        // SAFETY: `info` and the wide strings it points to outlive the call;
+        // the returned process handle (if any) is closed below.
+        let ok = unsafe { ShellExecuteExW(&mut info) };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            return Err(match code {
+                1223 => "Cancelled: the administrator (UAC) prompt was declined.".to_string(),
+                2 | 3 => format!("The uninstaller was not found: {file}"),
+                _ => format!("Could not start the uninstaller (Windows error {code})."),
+            });
+        }
+        if info.h_process.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: valid handle from ShellExecuteExW; closed exactly once.
+        unsafe {
+            let waited = WaitForSingleObject(info.h_process, timeout_ms);
+            let mut exit = 0u32;
+            let known = waited == WAIT_OBJECT_0
+                && GetExitCodeProcess(info.h_process, &mut exit) != 0
+                && exit != STILL_ACTIVE;
+            CloseHandle(info.h_process);
+            Ok(if known { Some(exit) } else { None })
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (uninstall_string, timeout_ms);
+        Err("Launching uninstallers is only supported on Windows.".to_string())
+    }
+}
+
 // ----------------------------------------------------------- Windows scan --
 
 #[cfg(windows)]
@@ -291,6 +426,7 @@ mod win {
                     removal: AppRemoval::WindowsUninstall {
                         uninstall_string: uninstall.trim().to_string(),
                     },
+                    removable: k.get_value::<u32, _>("NoRemove").unwrap_or(0) != 1,
                 });
             }
         }
@@ -354,6 +490,7 @@ mod mac {
                     last_used_unix: last_used.unwrap_or(0),
                     flags,
                     removal: AppRemoval::MacBundle { path },
+                    removable: true,
                 }
             })
             .collect()
@@ -459,6 +596,45 @@ mod tests {
         assert!(is_update_entry("Security Update for Windows"));
         assert!(!is_update_entry("Krita 5.2"));
         assert!(!is_update_entry("KBar Media Player"));
+    }
+
+    #[test]
+    fn uninstall_command_is_split_into_program_and_args() {
+        assert_eq!(
+            split_uninstall_command(
+                r#""C:\Program Files (x86)\Microsoft\Copilot\Installer\copilot_setup.exe" --uninstall --mscopilot --system-level"#
+            ),
+            (
+                r"C:\Program Files (x86)\Microsoft\Copilot\Installer\copilot_setup.exe".to_string(),
+                "--uninstall --mscopilot --system-level".to_string()
+            )
+        );
+        assert_eq!(
+            split_uninstall_command(r#""C:\a\unins000.exe""#),
+            (r"C:\a\unins000.exe".to_string(), String::new())
+        );
+        assert_eq!(
+            split_uninstall_command(r"C:\Program Files\App\unins000.exe /SILENT"),
+            (r"C:\Program Files\App\unins000.exe".to_string(), "/SILENT".to_string())
+        );
+        assert_eq!(
+            split_uninstall_command("MsiExec.exe /X{ABC-123}"),
+            ("MsiExec.exe".to_string(), "/X{ABC-123}".to_string())
+        );
+        assert_eq!(
+            split_uninstall_command(r"C:\x\remove.bat now"),
+            ("cmd.exe".to_string(), r"/C C:\x\remove.bat now".to_string())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launch_uninstaller_waits_and_returns_exit_code() {
+        // Harmless stand-in for a vendor uninstaller: proves the ShellExecuteExW
+        // struct layout, the wait, and exit-code retrieval.
+        assert_eq!(launch_uninstaller("cmd.exe /C exit 7", 30_000), Ok(Some(7)));
+        let missing = launch_uninstaller(r#""C:\definitely\missing\unins000.exe""#, 1_000);
+        assert!(missing.is_err());
     }
 
     #[test]

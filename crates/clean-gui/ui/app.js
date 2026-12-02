@@ -175,6 +175,8 @@ function showView(v) {
   // The app list is cheap to build (registry / bundle listing): scan lazily
   // the first time the screen is opened.
   if (v === "apps" && !appsReport && !appsScanning) appsScan();
+  // Space Analyze: whole system drive by default, scanned on first open.
+  if (v === "analyze") analyzeAutoStart();
   // Toolbox: catalog + size probes, first time only (Rescan re-probes).
   if (v === "toolbox" && !tbReport && !tbLoading) toolboxLoad();
   // Startup: enumerate autostart entries the first time the screen opens.
@@ -535,18 +537,49 @@ let anPath = null;
 let lastAnalyze = null;
 let anOpenExt = null; // extension whose drill-down is expanded
 
-$("btn-an-browse").addEventListener("click", async () => {
-  const p = await invoke("pick_folder");
-  if (!p) return;
+let anRunning = false;
+let anAutoStarted = false;
+
+function setAnPath(p) {
   anPath = p;
   const el = $("an-path");
   el.textContent = p; el.classList.add("set");
-  $("btn-an-scan").disabled = false;
+  $("btn-an-scan").disabled = anRunning;
+}
+
+$("btn-an-browse").addEventListener("click", async () => {
+  const p = await invoke("pick_folder");
+  if (!p) return;
+  setAnPath(p);
 });
 
-$("btn-an-scan").addEventListener("click", async () => {
-  if (!anPath) return;
+// Back to the default target: the whole system drive.
+$("btn-an-full").addEventListener("click", async () => {
+  if (anRunning) return;
+  try { setAnPath(await invoke("default_scan_root")); } catch (err) { toast(String(err), true); return; }
+  runAnalyze();
+});
+
+// Space Analyze defaults to the WHOLE system drive and starts by itself the
+// first time the screen is opened. The saved snapshot (if any) shows instantly
+// and the USN-journal delta refreshes it behind the scenes, so after the first
+// full walk this is a seconds-long operation.
+async function analyzeAutoStart() {
+  if (anAutoStarted || anRunning) return;
+  anAutoStarted = true;
+  if (!anPath) {
+    try { setAnPath(await invoke("default_scan_root")); } catch (_) { return; }
+  }
+  runAnalyze();
+}
+
+$("btn-an-scan").addEventListener("click", () => runAnalyze());
+
+async function runAnalyze() {
+  if (!anPath || anRunning) return;
+  anRunning = true;
   $("btn-an-scan").disabled = true;
+  $("btn-an-full").disabled = true;
   // Instant view: last saved snapshot of this root, if one exists. The
   // fresh scan then runs behind it (usually a quick USN-journal diff).
   let cachedShown = false;
@@ -575,9 +608,11 @@ $("btn-an-scan").addEventListener("click", async () => {
     toast(String(err), true);
   } finally {
     $("an-progress").classList.remove("on");
+    anRunning = false;
     $("btn-an-scan").disabled = false;
+    $("btn-an-full").disabled = false;
   }
-});
+}
 
 function fmtAge(secs) {
   if (secs < 90) return t("age_just_now");
@@ -1095,7 +1130,9 @@ function renderApps() {
       '<div class="rule-detail"><div class="rule-name">' + esc(a.name) + tags + '</div>' +
       '<div class="rule-base">' + meta.join(" &middot; ") + '</div></div>' +
       '<div class="rule-bytes">' + (a.bytes ? esc(fmtBytes(a.bytes)) : "-") + '</div>' +
-      '<button class="btn ghost small" data-uninstall="' + a.index + '">' + t("uninstall") + '</button></div>';
+      (a.removable === false
+        ? '<button class="btn ghost small" disabled title="' + esc(t("not_removable")) + '">' + t("uninstall") + '</button></div>'
+        : '<button class="btn ghost small" data-uninstall="' + a.index + '">' + t("uninstall") + '</button></div>');
   }
   html += "</div>";
   $("apps-list").innerHTML = html;
@@ -1124,11 +1161,16 @@ async function uninstallApp(index) {
     isTrash ? t("move_to_bin") : t("launch_uninstaller"));
   if (!ok) return;
   try {
+    if (!isTrash) toast(tf("toast_uninstaller", { name: a.name }));
     const res = await invoke("app_uninstall", { index });
     if (res.launched) {
-      // Windows: the vendor uninstaller now owns the flow; the list refreshes
-      // when the user hits Rescan after finishing it.
-      toast(tf("toast_uninstaller", { name: a.name }));
+      // Windows: the vendor uninstaller owned the flow until it exited. Rescan
+      // and check whether the app is really gone instead of assuming success.
+      await appsScan();
+      const stillThere = appsReport && appsReport.apps.some(
+        (x) => x.name === a.name && x.version === a.version);
+      toast(tf(stillThere ? "toast_uninstall_unfinished" : "toast_uninstalled", { name: a.name }),
+        stillThere);
     } else if (res.recycled > 0) {
       toast(tf("toast_app_trashed", { name: a.name, bytes: fmtBytes(res.bytes) }));
       refreshUndo();

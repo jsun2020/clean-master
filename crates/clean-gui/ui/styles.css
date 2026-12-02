@@ -134,6 +134,8 @@ body {
 .btn.primary:disabled { background: #b9cfc5; box-shadow: none; cursor: not-allowed; }
 .btn.ghost { background: var(--card); color: var(--ink); border-color: var(--line); }
 .btn.ghost:hover { border-color: #cfccc2; }
+.btn.ghost:disabled { opacity: .45; cursor: not-allowed; }
+.btn.ghost:disabled:hover { border-color: var(--line); }
 .btn.small { padding: 7px 12px; font-size: 12px; width: 100%; }
 .side .btn.ghost { background: transparent; color: #dcefe6; border-color: rgba(255,255,255,.22); }
 .side .btn.ghost:hover { border-color: var(--emerald-hi); color: #fff; }

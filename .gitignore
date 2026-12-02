@@ -5,3 +5,4 @@ clean-undo-*.json
 prd.md
 crates/clean-gui/gen/
 windows search everything in depths github repo.md
+/dist

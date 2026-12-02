@@ -925,6 +925,8 @@ struct AppDto {
     /// "uninstaller" (Windows: vendor uninstaller is launched) or
     /// "trash" (macOS: bundle is recycled, undo-able).
     removal: String,
+    /// false = vendor marked the entry NoRemove; the UI disables Uninstall.
+    removable: bool,
 }
 
 #[derive(Serialize)]
@@ -940,6 +942,8 @@ struct AppsDto {
 struct AppRemoveDto {
     /// Windows: the vendor uninstaller was launched (finish it there, rescan).
     launched: bool,
+    /// Windows: exit code of the launched process when it finished in time.
+    exit_code: Option<u32>,
     /// macOS: the bundle was moved to the Trash.
     recycled: usize,
     bytes: u64,
@@ -975,6 +979,7 @@ async fn apps_scan(app: AppHandle, state: State<'_, AppState>) -> Result<AppsDto
                 location: a.location.clone(),
                 last_used_unix: a.last_used_unix,
                 flags: a.flags.clone(),
+                removable: a.removable,
                 removal: match a.removal {
                     AppRemoval::WindowsUninstall { .. } => "uninstaller".to_string(),
                     AppRemoval::MacBundle { .. } => "trash".to_string(),
@@ -990,23 +995,30 @@ async fn apps_scan(app: AppHandle, state: State<'_, AppState>) -> Result<AppsDto
 async fn app_uninstall(state: State<'_, AppState>, index: usize) -> Result<AppRemoveDto, String> {
     // Re-derive the removal action from server-side state; the webview only
     // ever supplies an index.
-    let (removal, size) = {
+    let (removal, size, removable) = {
         let apps = state.apps.lock().map_err(|_| "state lock poisoned")?;
         let Some(a) = apps.get(index) else {
             return Err("No such app. Rescan first.".into());
         };
-        (a.removal.clone(), a.size_bytes)
+        (a.removal.clone(), a.size_bytes, a.removable)
     };
+    if !removable {
+        return Err("Windows marks this component as non-removable.".into());
+    }
     match removal {
         AppRemoval::WindowsUninstall { uninstall_string } => {
             // Launch the vendor's own uninstaller, exactly like Settings >
-            // Apps. Clean Master never deletes program files itself.
-            std::process::Command::new("cmd")
-                .args(["/C", &uninstall_string])
-                .spawn()
-                .map_err(|e| format!("could not launch the uninstaller: {e}"))?;
+            // Apps (ShellExecute: system-level uninstallers get a UAC prompt).
+            // Clean Master never deletes program files itself. Blocks until
+            // the uninstaller process exits so the UI can rescan and verify.
+            let exit_code = tauri::async_runtime::spawn_blocking(move || {
+                clean_core::appscan::launch_uninstaller(&uninstall_string, 15 * 60 * 1000)
+            })
+            .await
+            .map_err(|e| format!("uninstall task failed: {e}"))??;
             Ok(AppRemoveDto {
                 launched: true,
+                exit_code,
                 recycled: 0,
                 bytes: 0,
                 failed: 0,
@@ -1035,6 +1047,7 @@ async fn app_uninstall(state: State<'_, AppState>, index: usize) -> Result<AppRe
                 };
                 Ok(AppRemoveDto {
                     launched: false,
+                    exit_code: None,
                     recycled: outcome.deleted,
                     bytes: outcome.bytes,
                     failed: outcome.failed.len(),
@@ -1526,6 +1539,22 @@ async fn startup_undelay(state: State<'_, AppState>, index: usize) -> Result<Sta
     Ok(dto)
 }
 
+/// Default Space Analyze target: the whole system drive (`C:\`), or `/` on
+/// macOS. Analyze is read-only and uses the snapshot + USN-journal delta
+/// engine, so scanning a whole disk by default is cheap after the first run.
+#[tauri::command]
+fn default_scan_root() -> String {
+    #[cfg(windows)]
+    {
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+        format!("{}\\", drive.trim_end_matches(['\\', '/']))
+    }
+    #[cfg(not(windows))]
+    {
+        "/".to_string()
+    }
+}
+
 #[tauri::command]
 async fn pick_folder() -> Result<Option<String>, String> {
     // E2E seam: native dialogs cannot be automated, so tests preselect the
@@ -1582,6 +1611,7 @@ fn main() {
             undo_status,
             undo_last,
             pick_folder,
+            default_scan_root,
             toolbox_list,
             toolbox_run,
             toolbox_cancel,

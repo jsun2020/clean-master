@@ -19,3 +19,6 @@ tempfile = "3"
 lto = true
 strip = true
 codegen-units = 1
+
+[patch.crates-io]
+webview2-com-sys = { path = "vendor/webview2-com-sys" }
